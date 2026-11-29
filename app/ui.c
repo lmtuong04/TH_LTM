@@ -1,5 +1,8 @@
 #include "ui.h"
 
+#include "client.h"
+#include "protocol.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,7 +31,7 @@ static int read_choice(FILE *in, FILE *out)
     if (read_line(in, out, "Chon: ", line, sizeof line) < 0)
         return feof(in) ? -1 : -2;
     choice = strtol(line, &end, 10);
-    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 7) {
+    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 9) {
         fputs("Loi: lua chon khong hop le.\n", out);
         return -2;
     }
@@ -151,6 +154,117 @@ static void remove_room(Model *model, FILE *in, FILE *out)
         fputs("Loi: khong tim thay phong.\n", out);
 }
 
+/* B7: quét LAN -> chọn thiết bị -> thêm vào phòng (kèm ip/port). */
+static void scan_and_add(Model *model, FILE *in, FILE *out)
+{
+    DiscoveredDevice found[SCAN_MAX];
+    char line[32];
+    char *end;
+    long pick;
+    int n, i;
+
+    n = client_scan(model->app_id, found, SCAN_MAX);
+    if (n < 0) {
+        fputs("Loi: quet that bai.\n", out);
+        return;
+    }
+    if (n == 0) {
+        fputs("Khong tim thay thiet bi nao.\n", out);
+        return;
+    }
+    for (i = 0; i < n; i++)
+        fprintf(out, "%d. %s (%s) %s:%d\n", i + 1,
+                found[i].id, found[i].type, found[i].ip, found[i].port);
+
+    if (read_line(in, out, "Chon so: ", line, sizeof line) < 0)
+        return;
+    pick = strtol(line, &end, 10);
+    if (*line == '\0' || *end != '\0' || pick < 1 || pick > n) {
+        fputs("Loi: lua chon khong hop le.\n", out);
+        return;
+    }
+
+    {
+        char house_name[MODEL_NAME_LEN];
+        char room_name[MODEL_NAME_LEN];
+        House *house;
+        Room *room;
+        DeviceRef ref;
+
+        if (read_line(in, out, "Ten nha: ", house_name, sizeof house_name) < 0 ||
+            read_line(in, out, "Ten phong: ", room_name, sizeof room_name) < 0)
+            return;
+        house = model_find_house(model, house_name);
+        if (!house) {
+            fputs("Loi: khong tim thay nha.\n", out);
+            return;
+        }
+        room = house_find_room(house, room_name);
+        if (!room) {
+            fputs("Loi: khong tim thay phong.\n", out);
+            return;
+        }
+        memset(&ref, 0, sizeof ref);
+        snprintf(ref.id, sizeof ref.id, "%s", found[pick - 1].id);
+        snprintf(ref.type, sizeof ref.type, "%s", found[pick - 1].type);
+        snprintf(ref.ip, sizeof ref.ip, "%s", found[pick - 1].ip);
+        ref.port = found[pick - 1].port;
+        if (room_add_device(room, &ref))
+            fputs("Da them thiet bi.\n", out);
+        else
+            fputs("Loi: khong the them thiet bi (trung id?).\n", out);
+    }
+}
+
+/* B8: chọn thiết bị trong model -> CONNECT -> lưu token vào DeviceRef. */
+static void connect_device_menu(Model *model, FILE *in, FILE *out)
+{
+    DeviceRef *refs[128];
+    char line[32], password[MODEL_TOKEN_LEN * 2];
+    char token[MODEL_TOKEN_LEN];
+    char *end;
+    long pick;
+    int n = 0, i;
+
+    for (size_t h = 0; h < model->n_houses && n < 128; h++)
+        for (size_t r = 0; r < model->houses[h].n_rooms && n < 128; r++)
+            for (size_t d = 0; d < model->houses[h].rooms[r].n_devices && n < 128; d++)
+                refs[n++] = &model->houses[h].rooms[r].devices[d];
+
+    if (n == 0) {
+        fputs("Chua co thiet bi nao.\n", out);
+        return;
+    }
+    for (i = 0; i < n; i++)
+        fprintf(out, "%d. %s (%s) %s:%d\n", i + 1,
+                refs[i]->id, refs[i]->type, refs[i]->ip, refs[i]->port);
+
+    if (read_line(in, out, "Chon so: ", line, sizeof line) < 0)
+        return;
+    pick = strtol(line, &end, 10);
+    if (*line == '\0' || *end != '\0' || pick < 1 || pick > n) {
+        fputs("Loi: lua chon khong hop le.\n", out);
+        return;
+    }
+    if (read_line(in, out, "Mat khau: ", password, sizeof password) < 0)
+        return;
+
+    {
+        DeviceRef *ref = refs[pick - 1];
+        int rc = client_connect_device(ref->ip, ref->port, ref->id,
+                                       model->app_id, password,
+                                       token, sizeof token, 3000);
+        if (rc == ST_OK) {
+            snprintf(ref->token, sizeof ref->token, "%s", token);
+            fputs("Da ket noi.\n", out);
+        } else if (rc > 0) {
+            fprintf(out, "Loi: %s\n", proto_status_text(rc));
+        } else {
+            fputs("Loi: khong ket noi duoc.\n", out);
+        }
+    }
+}
+
 int ui_menu(Model *model, FILE *in, FILE *out)
 {
     if (!model || !in || !out)
@@ -163,6 +277,8 @@ int ui_menu(Model *model, FILE *in, FILE *out)
               "5. Them phong\n"
               "6. Sua ten phong\n"
               "7. Xoa phong\n"
+              "8. Quet & them thiet bi\n"
+              "9. Ket noi thiet bi\n"
               "0. Thoat\n", out);
         int choice = read_choice(in, out);
         switch (choice) {
@@ -188,6 +304,12 @@ int ui_menu(Model *model, FILE *in, FILE *out)
             break;
         case 7:
             remove_room(model, in, out);
+            break;
+        case 8:
+            scan_and_add(model, in, out);
+            break;
+        case 9:
+            connect_device_menu(model, in, out);
             break;
         default:
             if (choice == -1)

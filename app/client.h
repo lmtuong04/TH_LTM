@@ -3,11 +3,41 @@
 
 #include <stddef.h>
 
+#include "model.h"
+
+/* Thiết bị tìm thấy qua UDP scan. */
+typedef struct {
+    char id[MODEL_ID_LEN];
+    char type[MODEL_TYPE_LEN];
+    char ip[MODEL_IP_LEN];
+    int  port;
+} DiscoveredDevice;
+
+#define SCAN_WINDOW_MS 2000   /* quét trong 2 giây */
+#define SCAN_MAX       64
+
 int client_connect(const char *host, const char *service, int timeout_ms);
 int client_set_recv_timeout(int fd, int timeout_ms);
 int client_send(int fd, const char *line);
 int client_recv(int fd, char *out, size_t cap);
 int client_exchange(int fd, const char *send, char *recv, size_t cap);
 void client_close(int fd);
+
+/* B6: broadcast "SCAN <app_id>" tới dest_host:dest_port (thường
+ * "255.255.255.255", PROTO_UDP_PORT), gom phản hồi "DEVICE ..." trong
+ * window_ms mili-giây, khử trùng theo id. Trả số thiết bị tìm thấy,
+ * -1 nếu lỗi socket. */
+int client_scan_ex(const char *app_id, const char *dest_host, int dest_port,
+                   DiscoveredDevice *out, int max, int window_ms);
+
+/* Quét broadcast mặc định: 255.255.255.255:PROTO_UDP_PORT, 2 giây. */
+int client_scan(const char *app_id, DiscoveredDevice *out, int max);
+
+/* B8: CONNECT <id> <app_id> <password> tới host:port.
+ * Trả mã trạng thái server (ST_OK=200 khi thành công, token ghi vào
+ * token/cap), hoặc -1 nếu lỗi mạng/giao thức. */
+int client_connect_device(const char *host, int port, const char *id,
+                          const char *app_id, const char *password,
+                          char *token, size_t token_cap, int timeout_ms);
 
 #endif
