@@ -2,10 +2,12 @@
 #include "server.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "config.h"
 #include "protocol.h"
 
 static Device make_dev(DeviceType type, const char *id, const char *pass)
@@ -82,6 +84,7 @@ static void test_connect_info_flow(void)
     c.fd = sv[0];
     c.list = &list;
     c.auth = &auth;
+    c.conf_path = NULL;
 
     /* CONNECT sai số tham số -> 400 */
     {
@@ -163,9 +166,98 @@ static void test_connect_info_flow(void)
     close(sv[1]);
 }
 
+/* A9: PASSWD đổi mật khẩu, huỷ token cũ, ghi lại devices.conf. */
+static void test_passwd_persist(void)
+{
+    static Device devs[1];
+    DeviceList list = { devs, 1 };
+    AuthTable auth;
+    TcpClient c;
+    const char *conf = "build/test_a9.conf";
+    char reply[256];
+    char token[AUTH_TOKEN_LEN + 1] = "";
+    int sv[2];
+
+    devs[0] = make_dev(DEV_LIGHT, "LIGHT-01", "1234");
+
+    /* tạo file conf bằng config_save */
+    CHECK(config_save(conf, &list) == 0);
+
+    auth_table_init(&auth);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    c.fd = sv[0];
+    c.list = &list;
+    c.auth = &auth;
+    c.conf_path = conf;
+
+    /* CONNECT lấy token */
+    {
+        char line[] = "CONNECT LIGHT-01 app1 1234";
+        CHECK(tcp_handle_command(&c, line) == 1);
+    }
+    CHECK(recv(sv[1], reply, sizeof reply - 1, 0) > 0);
+    reply[strcspn(reply, "\n")] = '\0';
+    CHECK(strncmp(reply, "200 ", 4) == 0);
+    strcpy(token, reply + 4);
+
+    /* PASSWD sai old -> 401 */
+    {
+        char line[256];
+        snprintf(line, sizeof line, "PASSWD LIGHT-01 app1 %s 9999 newpass", token);
+        CHECK(tcp_handle_command(&c, line) == 1);
+    }
+    CHECK(recv(sv[1], reply, sizeof reply - 1, 0) > 0);
+    reply[strcspn(reply, "\n")] = '\0';
+    CHECK_STR(reply, "401 AUTH_FAILED");
+
+    /* PASSWD đúng -> 200, token cũ bị huỷ */
+    {
+        char line[256];
+        snprintf(line, sizeof line, "PASSWD LIGHT-01 app1 %s 1234 newpass", token);
+        CHECK(tcp_handle_command(&c, line) == 1);
+    }
+    CHECK(recv(sv[1], reply, sizeof reply - 1, 0) > 0);
+    reply[strcspn(reply, "\n")] = '\0';
+    CHECK_STR(reply, "200 OK");
+
+    /* token cũ -> 403 */
+    {
+        char line[256];
+        snprintf(line, sizeof line, "INFO LIGHT-01 app1 %s", token);
+        CHECK(tcp_handle_command(&c, line) == 1);
+    }
+    CHECK(recv(sv[1], reply, sizeof reply - 1, 0) > 0);
+    reply[strcspn(reply, "\n")] = '\0';
+    CHECK_STR(reply, "403 FORBIDDEN");
+
+    /* CONNECT lại bằng mật khẩu mới -> 200 */
+    {
+        char line[] = "CONNECT LIGHT-01 app1 newpass";
+        CHECK(tcp_handle_command(&c, line) == 1);
+    }
+    CHECK(recv(sv[1], reply, sizeof reply - 1, 0) > 0);
+    reply[strcspn(reply, "\n")] = '\0';
+    CHECK(strncmp(reply, "200 ", 4) == 0);
+
+    /* file conf đã cập nhật mật khẩu mới */
+    {
+        size_t n = 0;
+        Device *loaded = config_load(conf, &n);
+        CHECK(loaded != NULL && n == 1);
+        if (loaded && n == 1)
+            CHECK_STR(loaded[0].password, "newpass");
+        free(loaded);
+    }
+
+    close(sv[0]);
+    close(sv[1]);
+    remove(conf);
+}
+
 int main(void)
 {
     RUN(test_auth_table);
     RUN(test_connect_info_flow);
+    RUN(test_passwd_persist);
     return TEST_DONE();
 }

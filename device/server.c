@@ -9,6 +9,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "config.h"
 #include "protocol.h"
 
 int udp_open(int port)
@@ -205,6 +206,32 @@ static int cmd_info(TcpClient *c, char **argv)
     return send_line(c->fd, "200 %s", desc) == 0 ? 1 : 0;
 }
 
+/* PASSWD <device_id> <app_id> <token> <old> <new>
+ * -> 200 | 401 (old sai) | 403 | 404 | 422 | 500 (không ghi được conf)
+ * Đổi xong huỷ mọi token của app_id -> client phải CONNECT lại. */
+static int cmd_passwd(TcpClient *c, char **argv)
+{
+    Device *d;
+    const char *nw = argv[5];
+
+    d = find_device(c->list, argv[1]);
+    if (!d)
+        return reply(c->fd, ST_NOT_FOUND) ? 1 : 0;
+    if (!auth_check(c->auth, argv[2], argv[3]))
+        return reply(c->fd, ST_FORBIDDEN) ? 1 : 0;
+    if (strcmp(d->password, argv[4]) != 0)
+        return reply(c->fd, ST_AUTH_FAILED) ? 1 : 0;
+    if (strlen(nw) >= DEV_PASSWD_LEN)
+        return reply(c->fd, ST_INVALID_VALUE) ? 1 : 0;
+
+    snprintf(d->password, sizeof d->password, "%s", nw);
+    auth_revoke_app(c->auth, argv[2]);
+
+    if (c->conf_path && config_save(c->conf_path, c->list) != 0)
+        return reply(c->fd, 500) ? 1 : 0;
+    return reply(c->fd, ST_OK) ? 1 : 0;
+}
+
 int tcp_handle_command(TcpClient *c, char *line)
 {
     char *argv[PROTO_MAX_ARGS];
@@ -224,7 +251,12 @@ int tcp_handle_command(TcpClient *c, char *line)
             return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
         return cmd_info(c, argv);
     }
-    /* TODO A11: SET/STATS/PASSWD/TIMER */
+    if (strcmp(argv[0], "PASSWD") == 0) {
+        if (argc != 6)
+            return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
+        return cmd_passwd(c, argv);
+    }
+    /* TODO A11: SET/STATS/TIMER */
     return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
 }
 
@@ -269,6 +301,7 @@ static void *tcp_thread_main(void *arg)
         c->fd = cfd;
         c->list = srv->list;
         c->auth = srv->auth;
+        c->conf_path = srv->conf_path;
         if (pthread_create(&t, NULL, client_main, c) != 0) {
             free(c);
             close(cfd);
@@ -280,7 +313,7 @@ static void *tcp_thread_main(void *arg)
 }
 
 int tcp_server_start(TcpServer *srv, const DeviceList *list,
-                     AuthTable *auth, int port)
+                     AuthTable *auth, const char *conf_path, int port)
 {
     memset(srv, 0, sizeof *srv);
     srv->fd = tcp_open(port);
@@ -288,6 +321,7 @@ int tcp_server_start(TcpServer *srv, const DeviceList *list,
         return -1;
     srv->list = list;
     srv->auth = auth;
+    srv->conf_path = conf_path;
     srv->running = 1;
     if (pthread_create(&srv->thread, NULL, tcp_thread_main, srv) != 0) {
         close(srv->fd);

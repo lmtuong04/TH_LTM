@@ -74,6 +74,7 @@ static void test_handle_command_unit(void)
     c.fd = sv[0];
     c.list = &list;
     c.auth = &auth;
+    c.conf_path = NULL;
 
     /* lệnh lạ -> 400 BAD_REQUEST, client vẫn tiếp tục */
     {
@@ -112,7 +113,7 @@ static void test_two_clients(void)
 
     devs[0] = make_dev(DEV_LIGHT, "LIGHT-01");
     auth_table_init(&auth);
-    CHECK(tcp_server_start(&srv, &list, &auth, 0) == 0);
+    CHECK(tcp_server_start(&srv, &list, &auth, NULL, 0) == 0);
 
     /* 2 client cùng lúc: c2 không bị chặn khi c1 còn mở */
     c1 = tcp_client(bound_port(srv.fd));
