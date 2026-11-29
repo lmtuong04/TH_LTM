@@ -31,7 +31,8 @@ int main(int argc, char **argv)
     list.items = devs;
     list.n = n;
 
-    hw_init(&list);
+    if (hw_init(&list) != 0)
+        fprintf(stderr, "device_sim: hw_init loi, van chay khong GPIO\n");
     auth_table_init(&auth);
 
     if (udp_server_start(&udp, &list, PROTO_UDP_PORT) != 0 ||
