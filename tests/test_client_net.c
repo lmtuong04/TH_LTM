@@ -115,9 +115,103 @@ static void test_connect_device(void)
     tcp_server_stop(&srv);
 }
 
+/* B9: client_passwd_device nói chuyện PASSWD với server thật. */
+static void test_passwd_device(void)
+{
+    static Device devs[1];
+    DeviceList list = { devs, 1 };
+    AuthTable auth;
+    TcpServer srv;
+    char token[MODEL_TOKEN_LEN];
+    int port, rc;
+
+    devs[0] = make_dev(DEV_LIGHT, "LIGHT-01", "Den", "1234");
+
+    auth_table_init(&auth);
+    CHECK(tcp_server_start(&srv, &list, &auth, NULL, 0) == 0);
+    port = bound_port(srv.fd);
+
+    CHECK(client_connect_device("127.0.0.1", port, "LIGHT-01",
+                                "app-xyz", "1234",
+                                token, sizeof token, 2000) == ST_OK);
+
+    /* id không tồn tại -> 404 */
+    rc = client_passwd_device("127.0.0.1", port, "NOPE", "app-xyz",
+                              token, "1234", "5678", 2000);
+    CHECK(rc == ST_NOT_FOUND);
+
+    /* token rỗng -> proto_split thấy trường rỗng -> 400 */
+    rc = client_passwd_device("127.0.0.1", port, "LIGHT-01", "app-xyz",
+                              "", "1234", "5678", 2000);
+    CHECK(rc == ST_BAD_REQUEST);
+
+    /* mật khẩu cũ sai -> 401 */
+    rc = client_passwd_device("127.0.0.1", port, "LIGHT-01", "app-xyz",
+                              token, "9999", "5678", 2000);
+    CHECK(rc == ST_AUTH_FAILED);
+
+    /* đổi đúng -> 200; token cũ bị thu hồi -> PASSWD lại -> 403 */
+    rc = client_passwd_device("127.0.0.1", port, "LIGHT-01", "app-xyz",
+                              token, "1234", "5678", 2000);
+    CHECK(rc == ST_OK);
+    rc = client_passwd_device("127.0.0.1", port, "LIGHT-01", "app-xyz",
+                              token, "5678", "9999", 2000);
+    CHECK(rc == ST_FORBIDDEN);
+
+    /* mật khẩu mới đã có hiệu lực: cũ -> 401, mới -> 200 */
+    rc = client_connect_device("127.0.0.1", port, "LIGHT-01",
+                               "app-xyz", "1234",
+                               token, sizeof token, 2000);
+    CHECK(rc == ST_AUTH_FAILED);
+    rc = client_connect_device("127.0.0.1", port, "LIGHT-01",
+                               "app-xyz", "5678",
+                               token, sizeof token, 2000);
+    CHECK(rc == ST_OK);
+
+    /* không có server -> -1 */
+    rc = client_passwd_device("127.0.0.1", 1, "LIGHT-01", "app-xyz",
+                              token, "5678", "9999", 500);
+    CHECK(rc == -1);
+
+    tcp_server_stop(&srv);
+}
+
+/* B10: server nghe nhưng không trả lời -> recv timeout -> -1, không crash. */
+static void test_recv_timeout(void)
+{
+    int ls, rc;
+    struct sockaddr_in addr;
+    socklen_t alen = sizeof addr;
+    char token[MODEL_TOKEN_LEN];
+
+    ls = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(ls >= 0);
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(ls, (struct sockaddr *)&addr, sizeof addr) == 0);
+    CHECK(listen(ls, 1) == 0);
+    CHECK(getsockname(ls, (struct sockaddr *)&addr, &alen) == 0);
+
+    /* handshake xong (backlog), server không accept/trả lời -> timeout */
+    rc = client_connect_device("127.0.0.1", ntohs(addr.sin_port),
+                               "LIGHT-01", "app", "1234",
+                               token, sizeof token, 300);
+    CHECK(rc == -1);
+    rc = client_passwd_device("127.0.0.1", ntohs(addr.sin_port),
+                              "LIGHT-01", "app", "tok",
+                              "a", "b", 300);
+    CHECK(rc == -1);
+
+    close(ls);
+}
+
 int main(void)
 {
     RUN(test_scan);
     RUN(test_connect_device);
+    RUN(test_passwd_device);
+    RUN(test_recv_timeout);
     return TEST_DONE();
 }
