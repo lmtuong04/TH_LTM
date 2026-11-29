@@ -40,4 +40,12 @@ int client_connect_device(const char *host, int port, const char *id,
                           const char *app_id, const char *password,
                           char *token, size_t token_cap, int timeout_ms);
 
+/* B9: PASSWD tới host:port. Trả mã trạng thái (ST_OK khi đổi được),
+ * hoặc -1 nếu lỗi mạng/giao thức. Thành công -> token cũ bị thu hồi,
+ * app phải CONNECT lại bằng mật khẩu mới. */
+int client_passwd_device(const char *host, int port, const char *id,
+                         const char *app_id, const char *token,
+                         const char *old_pw, const char *new_pw,
+                         int timeout_ms);
+
 #endif

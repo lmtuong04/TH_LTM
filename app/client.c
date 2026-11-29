@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stddef.h>
@@ -50,10 +51,39 @@ int client_connect(const char *host, const char *service, int timeout_ms)
 
     int fd = -1;
     for (struct addrinfo *p = resolved; p != NULL; p = p->ai_next) {
+        int flags, cr = -1;
+
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0)
             continue;
-        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0)
+
+        /* connect() non-blocking + select(timeout): host chết/rút điện
+         * không làm app treo chờ TCP timeout của hệ điều hành (B10). */
+        flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            close(fd);
+            fd = -1;
+            continue;
+        }
+        cr = connect(fd, p->ai_addr, p->ai_addrlen);
+        if (cr < 0 && errno == EINPROGRESS) {
+            fd_set wfds;
+            struct timeval tv;
+            tv.tv_sec = timeout_ms / 1000;
+            tv.tv_usec = (timeout_ms % 1000) * 1000;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+            if (select(fd + 1, NULL, &wfds, NULL, &tv) > 0) {
+                int err = 0;
+                socklen_t elen = sizeof err;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0)
+                    cr = err ? -1 : 0;
+            } else {
+                errno = ETIMEDOUT;
+            }
+        }
+        fcntl(fd, F_SETFL, flags);
+        if (cr == 0)
             break;
         close(fd);
         fd = -1;
@@ -273,7 +303,21 @@ int client_scan(const char *app_id, DiscoveredDevice *out, int max)
                           out, max, SCAN_WINDOW_MS);
 }
 
-/* ---- B8: CONNECT + lưu token -------------------------------------------- */
+/* ---- B8/B9: CONNECT / PASSWD -------------------------------------------- */
+
+/* "200 ..." -> ST_OK; "<code> ..." -> mã trạng thái; còn lại -> -1. */
+static int parse_status(const char *reply)
+{
+    char *end;
+    long code;
+
+    if (strncmp(reply, "200 ", 4) == 0)
+        return ST_OK;
+    code = strtol(reply, &end, 10);
+    if (end != reply && *end == ' ')
+        return (int)code;
+    return -1;
+}
 
 int client_connect_device(const char *host, int port, const char *id,
                           const char *app_id, const char *password,
@@ -308,11 +352,37 @@ int client_connect_device(const char *host, int port, const char *id,
         strcpy(token, t);
         return ST_OK;
     }
-    {
-        char *end;
-        long code = strtol(reply, &end, 10);
-        if (end != reply && *end == ' ')
-            return (int)code;
+    return parse_status(reply);
+}
+
+/* B9: PASSWD <id> <app_id> <token> <old> <new> -> mã trạng thái / -1.
+ * Thành công thì server huỷ mọi token của app -> phải CONNECT lại. */
+int client_passwd_device(const char *host, int port, const char *id,
+                         const char *app_id, const char *token,
+                         const char *old_pw, const char *new_pw,
+                         int timeout_ms)
+{
+    char service[8];
+    char cmd[PROTO_MAX_LINE];
+    char reply[PROTO_MAX_LINE];
+    int fd, rc;
+
+    if (!host || !id || !app_id || !token || !old_pw || !new_pw) {
+        errno = EINVAL;
+        return -1;
     }
-    return -1;
+    snprintf(service, sizeof service, "%d", port);
+    snprintf(cmd, sizeof cmd, "PASSWD %s %s %s %s %s",
+             id, app_id, token, old_pw, new_pw);
+
+    fd = client_connect(host, service, timeout_ms);
+    if (fd < 0)
+        return -1;
+    rc = client_exchange(fd, cmd, reply, sizeof reply);
+    client_close(fd);
+    if (rc != 1)
+        return -1;
+
+    reply[strcspn(reply, "\r\n")] = '\0';
+    return parse_status(reply);
 }

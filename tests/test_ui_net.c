@@ -143,9 +143,66 @@ static void test_menu_connect(void)
     model_free(&model);
 }
 
+/* B9: menu 10 doi mat khau -> token bi xoa, phai ket noi lai. */
+static void test_menu_passwd(void)
+{
+    static Device devs[1];
+    DeviceList list = { devs, 1 };
+    AuthTable auth;
+    TcpServer srv;
+    Model model;
+    House *house;
+    Room *room;
+    char output[8192] = {0};
+    char script[256];
+    int port;
+
+    devs[0] = make_dev();
+    auth_table_init(&auth);
+    CHECK(tcp_server_start(&srv, &list, &auth, NULL, 0) == 0);
+    port = bound_port(srv.fd);
+
+    model_init(&model);
+    strcpy(model.app_id, "apptest");
+    house = model_add_house(&model, "Nha");
+    room = house_add_room(house, "Phong");
+
+    {
+        DeviceRef ref;
+        memset(&ref, 0, sizeof ref);
+        strcpy(ref.id, "LIGHT-01");
+        strcpy(ref.type, "light");
+        strcpy(ref.ip, "127.0.0.1");
+        ref.port = port;
+        CHECK(room_add_device(room, &ref) != NULL);
+    }
+
+    /* 9=ket noi (1234), 10=doi mk (1234->5678), 9=ket noi mk moi, 0=thoat */
+    snprintf(script, sizeof script,
+             "9\n1\n1234\n10\n1\n1234\n5678\n9\n1\n5678\n0\n");
+    CHECK(run_menu(&model, script, output, sizeof output) == 0);
+
+    CHECK(strstr(output, "Da doi mat khau") != NULL);
+    CHECK(strstr(output, "Da ket noi.") != NULL);
+    CHECK(strcmp(devs[0].password, "5678") == 0);
+    /* sau lần connect cuối token phải có lại (32 hex) */
+    CHECK(strlen(room->devices[0].token) == AUTH_TOKEN_LEN);
+
+    /* sai mật khẩu cũ -> AUTH_FAILED, token giữ nguyên */
+    memset(output, 0, sizeof output);
+    snprintf(script, sizeof script, "10\n1\n0000\n1111\n0\n");
+    CHECK(run_menu(&model, script, output, sizeof output) == 0);
+    CHECK(strstr(output, "AUTH_FAILED") != NULL);
+    CHECK(strlen(room->devices[0].token) == AUTH_TOKEN_LEN);
+
+    tcp_server_stop(&srv);
+    model_free(&model);
+}
+
 int main(void)
 {
     RUN(test_menu_scan_add);
     RUN(test_menu_connect);
+    RUN(test_menu_passwd);
     return TEST_DONE();
 }

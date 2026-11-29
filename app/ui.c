@@ -3,6 +3,7 @@
 #include "client.h"
 #include "protocol.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,7 +32,7 @@ static int read_choice(FILE *in, FILE *out)
     if (read_line(in, out, "Chon: ", line, sizeof line) < 0)
         return feof(in) ? -1 : -2;
     choice = strtol(line, &end, 10);
-    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 9) {
+    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 10) {
         fputs("Loi: lua chon khong hop le.\n", out);
         return -2;
     }
@@ -216,6 +217,36 @@ static void scan_and_add(Model *model, FILE *in, FILE *out)
     }
 }
 
+/* Gom mọi DeviceRef trong model (tối đa max). Trả số lượng. */
+static int collect_refs(Model *model, DeviceRef *refs[], int max)
+{
+    int n = 0;
+
+    for (size_t h = 0; h < model->n_houses && n < max; h++)
+        for (size_t r = 0; r < model->houses[h].n_rooms && n < max; r++)
+            for (size_t d = 0; d < model->houses[h].rooms[r].n_devices && n < max; d++)
+                refs[n++] = &model->houses[h].rooms[r].devices[d];
+    return n;
+}
+
+static void print_refs(DeviceRef *refs[], int n, FILE *out)
+{
+    for (int i = 0; i < n; i++)
+        fprintf(out, "%d. %s (%s) %s:%d\n", i + 1,
+                refs[i]->id, refs[i]->type, refs[i]->ip, refs[i]->port);
+}
+
+/* B10: lỗi mạng -> thông báo theo errno (timeout / từ chối / chung). */
+static void print_net_error(FILE *out)
+{
+    if (errno == ETIMEDOUT || errno == EAGAIN || errno == EWOULDBLOCK)
+        fputs("Loi: thiet bi khong phan hoi (timeout).\n", out);
+    else if (errno == ECONNREFUSED)
+        fputs("Loi: thiet bi tu choi ket noi.\n", out);
+    else
+        fputs("Loi: khong ket noi duoc.\n", out);
+}
+
 /* B8: chọn thiết bị trong model -> CONNECT -> lưu token vào DeviceRef. */
 static void connect_device_menu(Model *model, FILE *in, FILE *out)
 {
@@ -224,20 +255,14 @@ static void connect_device_menu(Model *model, FILE *in, FILE *out)
     char token[MODEL_TOKEN_LEN];
     char *end;
     long pick;
-    int n = 0, i;
+    int n;
 
-    for (size_t h = 0; h < model->n_houses && n < 128; h++)
-        for (size_t r = 0; r < model->houses[h].n_rooms && n < 128; r++)
-            for (size_t d = 0; d < model->houses[h].rooms[r].n_devices && n < 128; d++)
-                refs[n++] = &model->houses[h].rooms[r].devices[d];
-
+    n = collect_refs(model, refs, 128);
     if (n == 0) {
         fputs("Chua co thiet bi nao.\n", out);
         return;
     }
-    for (i = 0; i < n; i++)
-        fprintf(out, "%d. %s (%s) %s:%d\n", i + 1,
-                refs[i]->id, refs[i]->type, refs[i]->ip, refs[i]->port);
+    print_refs(refs, n, out);
 
     if (read_line(in, out, "Chon so: ", line, sizeof line) < 0)
         return;
@@ -260,7 +285,58 @@ static void connect_device_menu(Model *model, FILE *in, FILE *out)
         } else if (rc > 0) {
             fprintf(out, "Loi: %s\n", proto_status_text(rc));
         } else {
-            fputs("Loi: khong ket noi duoc.\n", out);
+            print_net_error(out);
+        }
+    }
+}
+
+/* B9: chọn thiết bị -> PASSWD old/new -> xoá token (phải CONNECT lại). */
+static void change_password_menu(Model *model, FILE *in, FILE *out)
+{
+    DeviceRef *refs[128];
+    char line[32], old_pw[MODEL_TOKEN_LEN * 2], new_pw[MODEL_TOKEN_LEN * 2];
+    char *end;
+    long pick;
+    int n, rc;
+
+    n = collect_refs(model, refs, 128);
+    if (n == 0) {
+        fputs("Chua co thiet bi nao.\n", out);
+        return;
+    }
+    print_refs(refs, n, out);
+
+    if (read_line(in, out, "Chon so: ", line, sizeof line) < 0)
+        return;
+    pick = strtol(line, &end, 10);
+    if (*line == '\0' || *end != '\0' || pick < 1 || pick > n) {
+        fputs("Loi: lua chon khong hop le.\n", out);
+        return;
+    }
+    {
+        DeviceRef *ref = refs[pick - 1];
+        if (ref->token[0] == '\0') {
+            fputs("Loi: hay ket noi thiet bi truoc (menu 9).\n", out);
+            return;
+        }
+        if (read_line(in, out, "Mat khau cu: ", old_pw, sizeof old_pw) < 0 ||
+            read_line(in, out, "Mat khau moi: ", new_pw, sizeof new_pw) < 0)
+            return;
+        if (strcmp(old_pw, new_pw) == 0) {
+            fputs("Loi: mat khau moi trung mat khau cu.\n", out);
+            return;
+        }
+        rc = client_passwd_device(ref->ip, ref->port, ref->id,
+                                  model->app_id, ref->token,
+                                  old_pw, new_pw, 3000);
+        if (rc == ST_OK) {
+            /* server đã huỷ mọi token của app -> bắt CONNECT lại */
+            ref->token[0] = '\0';
+            fputs("Da doi mat khau. Hay ket noi lai (menu 9).\n", out);
+        } else if (rc > 0) {
+            fprintf(out, "Loi: %s\n", proto_status_text(rc));
+        } else {
+            print_net_error(out);
         }
     }
 }
@@ -279,6 +355,7 @@ int ui_menu(Model *model, FILE *in, FILE *out)
               "7. Xoa phong\n"
               "8. Quet & them thiet bi\n"
               "9. Ket noi thiet bi\n"
+              "10. Doi mat khau thiet bi\n"
               "0. Thoat\n", out);
         int choice = read_choice(in, out);
         switch (choice) {
@@ -310,6 +387,9 @@ int ui_menu(Model *model, FILE *in, FILE *out)
             break;
         case 9:
             connect_device_menu(model, in, out);
+            break;
+        case 10:
+            change_password_menu(model, in, out);
             break;
         default:
             if (choice == -1)
