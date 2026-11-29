@@ -46,6 +46,7 @@ typedef struct {
     volatile int running;
     const DeviceList *list;
     AuthTable *auth;
+    const char *conf_path;
 } TcpServer;
 
 /* Ngữ cảnh 1 kết nối client: socket + bảng thiết bị + bảng token. */
@@ -53,6 +54,7 @@ typedef struct {
     int fd;
     const DeviceList *list;
     AuthTable *auth;
+    const char *conf_path;  /* devices.conf để PASSWD ghi lại; NULL = không lưu */
 } TcpClient;
 
 /* Mở socket TCP listen (SO_REUSEADDR, backlog 16). Trả fd hoặc -1. */
@@ -60,12 +62,13 @@ int tcp_open(int port);
 
 /* Phân lệnh 1 dòng (đã bỏ '\n'). Trả 1: client còn tiếp tục;
  * 0: ngắt kết nối (QUIT) hoặc lỗi gửi.
- * A8: CONNECT + INFO (kiểm token). A11: SET/STATS/PASSWD/TIMER. */
+ * A8: CONNECT + INFO (kiểm token). A9: PASSWD. A11: SET/STATS/TIMER. */
 int tcp_handle_command(TcpClient *c, char *line);
 
-/* Mở socket + tạo luồng accept. 0 ok, -1 lỗi. */
+/* Mở socket + tạo luồng accept. 0 ok, -1 lỗi. conf_path truyền xuống
+ * TcpClient để PASSWD ghi lại devices.conf (có thể NULL). */
 int  tcp_server_start(TcpServer *srv, const DeviceList *list,
-                      AuthTable *auth, int port);
+                      AuthTable *auth, const char *conf_path, int port);
 void tcp_server_stop(TcpServer *srv);
 
 #endif

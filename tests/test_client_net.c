@@ -87,7 +87,7 @@ static void test_connect_device(void)
     devs[0] = make_dev(DEV_LIGHT, "LIGHT-01", "Den", "1234");
 
     auth_table_init(&auth);
-    CHECK(tcp_server_start(&srv, &list, &auth, 0) == 0);
+    CHECK(tcp_server_start(&srv, &list, &auth, NULL, 0) == 0);
     port = bound_port(srv.fd);
 
     /* đúng mật khẩu -> 200 + token 32 hex */

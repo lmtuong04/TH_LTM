@@ -168,6 +168,10 @@ int client_scan_ex(const char *app_id, const char *dest_host, int dest_port,
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0)
         return -1;
+    {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+    }
 
     /* bind cổng ephemeral để nhận phản hồi */
     {
