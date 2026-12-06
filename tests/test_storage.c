@@ -80,6 +80,32 @@ static void test_storage_rejects_invalid_file(void)
     CHECK(storage_load(path, &model) == -1);
     CHECK(model.n_houses == 0);
     model_free(&model);
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (!file)
+        return;
+    fputs("APP_ID\t0123456789abcdef0123456789abcdef\n"
+          "HOUSE\tNha\n"
+          "ROOM\tPhong\n"
+          "DEVICE\tLIGHT-01\n", file);
+    CHECK(fclose(file) == 0);
+    model_init(&model);
+    CHECK(storage_load(path, &model) == -1);
+    model_free(&model);
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (!file)
+        return;
+    fputs("APP_ID\t0123456789abcdef0123456789abcdef\n"
+          "HOUSE\tNha\n"
+          "ROOM\tPhong\n"
+          "DEVICE\tLIGHT-01\tlight\t127.0.0.1\tinvalid\ttoken\n", file);
+    CHECK(fclose(file) == 0);
+    model_init(&model);
+    CHECK(storage_load(path, &model) == -1);
+    model_free(&model);
     CHECK(unlink(path) == 0);
 }
 

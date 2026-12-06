@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -11,6 +12,50 @@
 #include "auth.h"
 #include "protocol.h"
 #include "server.h"
+
+struct udp_fixture {
+    int fd;
+};
+
+struct tcp_fixture {
+    int fd;
+};
+
+static void *send_scan_fixtures(void *arg)
+{
+    struct udp_fixture *fixture = arg;
+    struct sockaddr_storage client;
+    socklen_t client_len = sizeof client;
+    char request[128];
+    static const char *responses[] = {
+        "NOT_DEVICE BAD light 50001 name\n",
+        "DEVICE BAD light invalid name\n",
+        "DEVICE LIGHT-01 light 50001 Den\n",
+        "DEVICE LIGHT-01 light 50001 Den\n"
+    };
+
+    if (recvfrom(fixture->fd, request, sizeof request, 0,
+                 (struct sockaddr *)&client, &client_len) <= 0)
+        return NULL;
+    for (size_t i = 0; i < sizeof responses / sizeof responses[0]; i++)
+        sendto(fixture->fd, responses[i], strlen(responses[i]), 0,
+               (struct sockaddr *)&client, client_len);
+    return NULL;
+}
+
+static void *send_unexpected_tcp_reply(void *arg)
+{
+    struct tcp_fixture *fixture = arg;
+    int conn = accept(fixture->fd, NULL, NULL);
+    char request[128];
+
+    if (conn < 0)
+        return NULL;
+    if (recv(conn, request, sizeof request, 0) > 0)
+        send(conn, "not a status\n", 13, 0);
+    close(conn);
+    return NULL;
+}
 
 static Device make_dev(DeviceType type, const char *id, const char *name,
                        const char *pass)
@@ -71,7 +116,45 @@ static void test_scan(void)
 
     /* tham số sai -> -1 */
     CHECK(client_scan_ex(NULL, "127.0.0.1", port, found, SCAN_MAX, 100) == -1);
+    CHECK(client_scan_ex("app", NULL, port, found, SCAN_MAX, 100) == -1);
+    CHECK(client_scan_ex("app", "127.0.0.1", port, NULL, SCAN_MAX, 100) == -1);
     CHECK(client_scan_ex("app", "127.0.0.1", port, found, 0, 100) == -1);
+    CHECK(client_scan_ex("app", "127.0.0.1", port, found, SCAN_MAX, 0) == -1);
+    CHECK(client_scan_ex("app", " ", port, found, SCAN_MAX, 100) == -1);
+}
+
+static void test_scan_filters_bad_and_duplicate_replies(void)
+{
+    struct udp_fixture fixture;
+    struct sockaddr_in address;
+    socklen_t address_len = sizeof address;
+    DiscoveredDevice found[SCAN_MAX];
+    pthread_t thread;
+    int n;
+
+    fixture.fd = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(fixture.fd >= 0);
+    if (fixture.fd < 0)
+        return;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    CHECK(bind(fixture.fd, (struct sockaddr *)&address, sizeof address) == 0);
+    CHECK(getsockname(fixture.fd, (struct sockaddr *)&address,
+                      &address_len) == 0);
+    CHECK(pthread_create(&thread, NULL, send_scan_fixtures, &fixture) == 0);
+
+    n = client_scan_ex("app-test", "localhost", ntohs(address.sin_port),
+                       found, SCAN_MAX, 200);
+    CHECK(n == 1);
+    if (n == 1) {
+        CHECK_STR(found[0].id, "LIGHT-01");
+        CHECK_STR(found[0].ip, "127.0.0.1");
+    }
+
+    CHECK(pthread_join(thread, NULL) == 0);
+    close(fixture.fd);
 }
 
 /* B8: client_connect_device nói chuyện với tcp_server + auth thật. */
@@ -82,6 +165,7 @@ static void test_connect_device(void)
     AuthTable auth;
     TcpServer srv;
     char token[MODEL_TOKEN_LEN];
+    char tiny_token[2];
     int port, rc;
 
     devs[0] = make_dev(DEV_LIGHT, "LIGHT-01", "Den", "1234");
@@ -107,12 +191,51 @@ static void test_connect_device(void)
                                "app-xyz", "1234", token, sizeof token, 2000);
     CHECK(rc == ST_NOT_FOUND);
 
+    rc = client_connect_device("127.0.0.1", port, "LIGHT-01",
+                               "app-xyz", "1234",
+                               tiny_token, sizeof tiny_token, 2000);
+    CHECK(rc == -1);
+
+    CHECK(client_connect_device(NULL, port, "LIGHT-01", "app-xyz", "1234",
+                                token, sizeof token, 2000) == -1);
+
     /* không có server -> -1 */
     rc = client_connect_device("127.0.0.1", 1, "LIGHT-01",
                                "app-xyz", "1234", token, sizeof token, 500);
     CHECK(rc == -1);
 
     tcp_server_stop(&srv);
+}
+
+static void test_connect_device_rejects_malformed_reply(void)
+{
+    struct tcp_fixture fixture;
+    struct sockaddr_in address;
+    socklen_t address_len = sizeof address;
+    char token[MODEL_TOKEN_LEN];
+    pthread_t thread;
+
+    fixture.fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fixture.fd >= 0);
+    if (fixture.fd < 0)
+        return;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    CHECK(bind(fixture.fd, (struct sockaddr *)&address, sizeof address) == 0);
+    CHECK(listen(fixture.fd, 1) == 0);
+    CHECK(getsockname(fixture.fd, (struct sockaddr *)&address,
+                      &address_len) == 0);
+    CHECK(pthread_create(&thread, NULL, send_unexpected_tcp_reply,
+                         &fixture) == 0);
+
+    CHECK(client_connect_device("127.0.0.1", ntohs(address.sin_port),
+                                "LIGHT-01", "app-test", "1234",
+                                token, sizeof token, 1000) == -1);
+
+    CHECK(pthread_join(thread, NULL) == 0);
+    close(fixture.fd);
 }
 
 /* B9: client_passwd_device nói chuyện PASSWD với server thật. */
@@ -134,6 +257,9 @@ static void test_passwd_device(void)
     CHECK(client_connect_device("127.0.0.1", port, "LIGHT-01",
                                 "app-xyz", "1234",
                                 token, sizeof token, 2000) == ST_OK);
+
+    CHECK(client_passwd_device(NULL, port, "LIGHT-01", "app-xyz",
+                               token, "1234", "5678", 2000) == -1);
 
     /* id không tồn tại -> 404 */
     rc = client_passwd_device("127.0.0.1", port, "NOPE", "app-xyz",
@@ -210,7 +336,9 @@ static void test_recv_timeout(void)
 int main(void)
 {
     RUN(test_scan);
+    RUN(test_scan_filters_bad_and_duplicate_replies);
     RUN(test_connect_device);
+    RUN(test_connect_device_rejects_malformed_reply);
     RUN(test_passwd_device);
     RUN(test_recv_timeout);
     return TEST_DONE();

@@ -52,6 +52,21 @@ static int run_menu(Model *model, const char *script, char *out_text, size_t cap
     return rc;
 }
 
+static void add_device_ref(Model *model, int port, const char *token)
+{
+    House *house = model_add_house(model, "Nha");
+    Room *room = house_add_room(house, "Phong");
+    DeviceRef ref;
+
+    memset(&ref, 0, sizeof ref);
+    snprintf(ref.id, sizeof ref.id, "LIGHT-01");
+    snprintf(ref.type, sizeof ref.type, "light");
+    snprintf(ref.ip, sizeof ref.ip, "127.0.0.1");
+    ref.port = port;
+    snprintf(ref.token, sizeof ref.token, "%s", token);
+    CHECK(room_add_device(room, &ref) != NULL);
+}
+
 /* B7: menu 8 quet -> chon -> them vao phong (server UDP that). */
 static void test_menu_scan_add(void)
 {
@@ -143,6 +158,49 @@ static void test_menu_connect(void)
     model_free(&model);
 }
 
+static void test_menu_device_selection_errors(void)
+{
+    Model model;
+    char output[4096] = {0};
+
+    model_init(&model);
+    strcpy(model.app_id, "apptest");
+    CHECK(run_menu(&model, "9\n10\n0\n", output, sizeof output) == 0);
+    CHECK(strstr(output, "Chua co thiet bi nao.") != NULL);
+
+    model_free(&model);
+    model_init(&model);
+    strcpy(model.app_id, "apptest");
+    add_device_ref(&model, 1, "");
+    memset(output, 0, sizeof output);
+    CHECK(run_menu(&model, "9\nx\n10\nx\n10\n1\n0\n",
+                   output, sizeof output) == 0);
+    CHECK(strstr(output, "lua chon khong hop le") != NULL);
+    CHECK(strstr(output, "hay ket noi thiet bi truoc") != NULL);
+    model_free(&model);
+}
+
+static void test_menu_network_errors(void)
+{
+    Model model;
+    char output[4096] = {0};
+    const char *script =
+        "9\n1\n1234\n"
+        "10\n1\nold\nold\n"
+        "10\n1\nold\nnew\n"
+        "0\n";
+
+    model_init(&model);
+    strcpy(model.app_id, "apptest");
+    add_device_ref(&model, 1, "saved-token");
+    CHECK(run_menu(&model, script, output, sizeof output) == 0);
+    CHECK(strstr(output, "mat khau moi trung mat khau cu") != NULL);
+    CHECK(strstr(output, "thiet bi tu choi ket noi") != NULL ||
+          strstr(output, "thiet bi khong phan hoi") != NULL ||
+          strstr(output, "khong ket noi duoc") != NULL);
+    model_free(&model);
+}
+
 /* B9: menu 10 doi mat khau -> token bi xoa, phai ket noi lai. */
 static void test_menu_passwd(void)
 {
@@ -203,6 +261,8 @@ int main(void)
 {
     RUN(test_menu_scan_add);
     RUN(test_menu_connect);
+    RUN(test_menu_device_selection_errors);
+    RUN(test_menu_network_errors);
     RUN(test_menu_passwd);
     return TEST_DONE();
 }
