@@ -4,6 +4,7 @@
 #include "protocol.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,7 +33,7 @@ static int read_choice(FILE *in, FILE *out)
     if (read_line(in, out, "Chon: ", line, sizeof line) < 0)
         return feof(in) ? -1 : -2;
     choice = strtol(line, &end, 10);
-    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 11) {
+    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 12) {
         fputs("Loi: lua chon khong hop le.\n", out);
         return -2;
     }
@@ -420,6 +421,97 @@ static void control_device_menu(Model *model, FILE *in, FILE *out)
         print_net_error(out);
 }
 
+static int parse_info_number(const char *text, int max, int *value)
+{
+    char *end;
+    long parsed;
+
+    errno = 0;
+    parsed = strtol(text, &end, 10);
+    if (text[0] == '\0' || *end != '\0' || errno == ERANGE ||
+        parsed < 0 || parsed > max)
+        return -1;
+    *value = (int)parsed;
+    return 0;
+}
+
+static int parse_device_info(char *info, char *type, size_t type_cap,
+                             int *on, int *power)
+{
+    char *saveptr;
+    char *field;
+    int have_type = 0, have_on = 0, have_power = 0;
+
+    for (field = strtok_r(info, " ", &saveptr); field;
+         field = strtok_r(NULL, " ", &saveptr)) {
+        char *value = strchr(field, '=');
+
+        if (!value)
+            return -1;
+        *value++ = '\0';
+        if (strcmp(field, "type") == 0) {
+            size_t len = strlen(value);
+            if (len == 0 || len >= type_cap)
+                return -1;
+            memcpy(type, value, len + 1);
+            have_type = 1;
+        } else if (strcmp(field, "on") == 0) {
+            if (parse_info_number(value, 1, on) < 0)
+                return -1;
+            have_on = 1;
+        } else if (strcmp(field, "power") == 0) {
+            if (parse_info_number(value, INT_MAX, power) < 0)
+                return -1;
+            have_power = 1;
+        }
+    }
+    return have_type && have_on && have_power ? 0 : -1;
+}
+
+static void show_device_details_menu(Model *model, FILE *in, FILE *out)
+{
+    DeviceRef *refs[128];
+    char line[32], info[PROTO_MAX_LINE], type[MODEL_TYPE_LEN];
+    char *end;
+    long pick;
+    int n, rc, on, power;
+
+    n = collect_refs(model, refs, 128);
+    if (n == 0) {
+        fputs("Chua co thiet bi nao.\n", out);
+        return;
+    }
+    print_refs(refs, n, out);
+    if (read_line(in, out, "Chon so: ", line, sizeof line) < 0)
+        return;
+    pick = strtol(line, &end, 10);
+    if (*line == '\0' || *end != '\0' || pick < 1 || pick > n) {
+        fputs("Loi: lua chon khong hop le.\n", out);
+        return;
+    }
+
+    DeviceRef *ref = refs[pick - 1];
+    if (ref->token[0] == '\0') {
+        fputs("Loi: hay ket noi thiet bi truoc (menu 9).\n", out);
+        return;
+    }
+    rc = client_get_info(ref->ip, ref->port, ref->id, model->app_id,
+                         ref->token, info, sizeof info, 3000);
+    if (rc == ST_OK) {
+        if (parse_device_info(info, type, sizeof type, &on, &power) < 0) {
+            fputs("Loi: thong tin thiet bi khong hop le.\n", out);
+            return;
+        }
+        fputs("ID         LOAI     TRANG THAI   CONG SUAT (W)\n", out);
+        fprintf(out, "%-10s %-8s %-12s %d\n", ref->id, type,
+                on ? "BAT" : "TAT", power);
+    } else if (rc > 0) {
+        fprintf(out, "Loi: %s\n", proto_status_text(rc));
+    } else {
+        print_net_error(out);
+    }
+}
+
 int ui_menu(Model *model, FILE *in, FILE *out)
 {
     if (!model || !in || !out)
@@ -436,6 +528,7 @@ int ui_menu(Model *model, FILE *in, FILE *out)
               "9. Ket noi thiet bi\n"
               "10. Doi mat khau thiet bi\n"
               "11. Dieu khien den/quat\n"
+              "12. Xem chi tiet thiet bi\n"
               "0. Thoat\n", out);
         int choice = read_choice(in, out);
         switch (choice) {
@@ -473,6 +566,9 @@ int ui_menu(Model *model, FILE *in, FILE *out)
             break;
         case 11:
             control_device_menu(model, in, out);
+            break;
+        case 12:
+            show_device_details_menu(model, in, out);
             break;
         default:
             if (choice == -1)
