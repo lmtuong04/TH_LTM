@@ -2,6 +2,7 @@
 #include "client.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include <unistd.h>
 
 #include "auth.h"
+#include "hw.h"
 #include "protocol.h"
 #include "server.h"
 
@@ -19,6 +21,9 @@ struct udp_fixture {
 
 struct tcp_fixture {
     int fd;
+    const char *reply;
+    const char *expected_request;
+    int request_matched;
 };
 
 static void *send_scan_fixtures(void *arg)
@@ -48,11 +53,18 @@ static void *send_unexpected_tcp_reply(void *arg)
     struct tcp_fixture *fixture = arg;
     int conn = accept(fixture->fd, NULL, NULL);
     char request[128];
+    ssize_t n;
 
     if (conn < 0)
         return NULL;
-    if (recv(conn, request, sizeof request, 0) > 0)
-        send(conn, "not a status\n", 13, 0);
+    n = recv(conn, request, sizeof request - 1, 0);
+    if (n > 0) {
+        request[n] = '\0';
+        request[strcspn(request, "\r\n")] = '\0';
+        fixture->request_matched =
+            strcmp(request, fixture->expected_request) == 0;
+        send(conn, fixture->reply, strlen(fixture->reply), 0);
+    }
     close(conn);
     return NULL;
 }
@@ -209,7 +221,10 @@ static void test_connect_device(void)
 
 static void test_connect_device_rejects_malformed_reply(void)
 {
-    struct tcp_fixture fixture;
+    struct tcp_fixture fixture = {
+        .reply = "not a status\n",
+        .expected_request = "CONNECT LIGHT-01 app-test 1234"
+    };
     struct sockaddr_in address;
     socklen_t address_len = sizeof address;
     char token[MODEL_TOKEN_LEN];
@@ -235,6 +250,124 @@ static void test_connect_device_rejects_malformed_reply(void)
                                 token, sizeof token, 1000) == -1);
 
     CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(fixture.request_matched);
+    close(fixture.fd);
+}
+
+static void test_control_client_api(void)
+{
+    static Device devs[2];
+    DeviceList list = { devs, 2 };
+    AuthTable auth;
+    TcpServer srv;
+    FILE *hw_output = tmpfile();
+    char token[MODEL_TOKEN_LEN];
+    char info[128];
+    char stats[128];
+    char long_field[PROTO_MAX_LINE + 1];
+    int port;
+
+    CHECK(hw_output != NULL);
+    if (!hw_output)
+        return;
+    devs[0] = make_dev(DEV_LIGHT, "LIGHT-01", "Den", "1234");
+    devs[1] = make_dev(DEV_FAN, "FAN-01", "Quat", "1234");
+    devs[1].fan_speed = 1;
+    auth_table_init(&auth);
+    hw_init(&list);
+    hw_set_output(hw_output);
+    CHECK(tcp_server_start(&srv, &list, &auth, NULL, 0) == 0);
+    port = bound_port(srv.fd);
+
+    CHECK(client_connect_device("127.0.0.1", port, "LIGHT-01",
+                                "app-test", "1234",
+                                token, sizeof token, 1000) == ST_OK);
+    CHECK(client_send_set("127.0.0.1", port, "LIGHT-01", "app-test",
+                          token, "power", "on", 1000) == ST_OK);
+    CHECK(devs[0].on == 1 && devs[0].power_w == DEV_LIGHT_W);
+    CHECK(client_send_set("127.0.0.1", port, "FAN-01", "app-test",
+                          token, "speed", "2", 1000) == ST_OK);
+    CHECK(client_send_set("127.0.0.1", port, "FAN-01", "app-test",
+                          token, "power", "on", 1000) == ST_OK);
+    CHECK(devs[1].on == 1 && devs[1].fan_speed == 2 &&
+          devs[1].power_w == DEV_FAN_W2);
+
+    CHECK(client_get_info("127.0.0.1", port, "FAN-01", "app-test",
+                          token, info, sizeof info, 1000) == ST_OK);
+    CHECK_STR(info, "type=fan on=1 speed=2 power=45");
+    CHECK(client_send_set("127.0.0.1", port, "FAN-01", "app-test",
+                          token, "speed", "4", 1000) == ST_INVALID_VALUE);
+    CHECK(client_send_set("127.0.0.1", port, "FAN-01", "app-test",
+                          "invalid", "power", "off", 1000) == ST_FORBIDDEN);
+    CHECK(client_send_set("127.0.0.1", port, "FAN-01", "app-test",
+                          token, "bad key", "on", 1000) == -1);
+    CHECK(client_send_set("127.0.0.1", 0, "FAN-01", "app-test",
+                          token, "power", "off", 1000) == -1);
+    memset(long_field, 'x', sizeof long_field - 1);
+    long_field[sizeof long_field - 1] = '\0';
+    CHECK(client_send_set("127.0.0.1", port, long_field, "app-test",
+                          token, "power", "off", 1000) == -1);
+
+    CHECK(client_get_info("127.0.0.1", port, "FAN-01", "app-test",
+                          token, info, 0, 1000) == -1);
+    CHECK(client_get_info("127.0.0.1", port, "FAN-01", "app-test",
+                          token, info, 1, 1000) == -1);
+    CHECK(errno == EMSGSIZE);
+    CHECK(client_get_info("127.0.0.1", port, "FAN-01", "app-test",
+                          "invalid", info, sizeof info, 1000) == ST_FORBIDDEN);
+    CHECK(client_get_info("127.0.0.1", 1, "FAN-01", "app-test",
+                          token, info, sizeof info, 1000) == -1);
+
+    CHECK(client_get_stats("127.0.0.1", port, "FAN-01", "app-test",
+                           token, "DAY", "2026-12-06", stats, sizeof stats,
+                           1000) == ST_BAD_REQUEST);
+    CHECK(client_get_stats("127.0.0.1", 0, "FAN-01", "app-test",
+                           token, "DAY", "2026-12-06", stats, sizeof stats,
+                           1000) == -1);
+    CHECK(client_get_stats("127.0.0.1", port, "FAN-01", "app-test",
+                           token, "DAY", long_field, stats, sizeof stats,
+                           1000) == -1);
+
+    tcp_server_stop(&srv);
+    hw_close();
+    fclose(hw_output);
+}
+
+static void test_get_stats_parses_success_response(void)
+{
+    struct tcp_fixture fixture = {
+        .reply = "200 hours=3.50 kwh=0.140\n",
+        .expected_request =
+            "STATS LIGHT-01 app-test token-123 DAY 2026-12-06"
+    };
+    struct sockaddr_in address;
+    socklen_t address_len = sizeof address;
+    char stats[128];
+    pthread_t thread;
+
+    fixture.fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fixture.fd >= 0);
+    if (fixture.fd < 0)
+        return;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    CHECK(bind(fixture.fd, (struct sockaddr *)&address, sizeof address) == 0);
+    CHECK(listen(fixture.fd, 1) == 0);
+    CHECK(getsockname(fixture.fd, (struct sockaddr *)&address,
+                      &address_len) == 0);
+    CHECK(pthread_create(&thread, NULL, send_unexpected_tcp_reply,
+                         &fixture) == 0);
+
+    CHECK(client_get_stats("127.0.0.1", ntohs(address.sin_port),
+                           "LIGHT-01", "app-test", "token-123",
+                           "DAY", "2026-12-06", stats, sizeof stats,
+                           1000) == ST_OK);
+    CHECK_STR(stats, "hours=3.50 kwh=0.140");
+
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(fixture.request_matched);
     close(fixture.fd);
 }
 
@@ -339,6 +472,8 @@ int main(void)
     RUN(test_scan_filters_bad_and_duplicate_replies);
     RUN(test_connect_device);
     RUN(test_connect_device_rejects_malformed_reply);
+    RUN(test_control_client_api);
+    RUN(test_get_stats_parses_success_response);
     RUN(test_passwd_device);
     RUN(test_recv_timeout);
     return TEST_DONE();

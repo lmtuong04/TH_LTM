@@ -386,3 +386,130 @@ int client_passwd_device(const char *host, int port, const char *id,
     reply[strcspn(reply, "\r\n")] = '\0';
     return parse_status(reply);
 }
+
+static int protocol_field_valid(const char *field)
+{
+    return field && *field && strpbrk(field, " \t\r\n") == NULL;
+}
+
+static int exchange_device_command(const char *host, int port,
+                                   const char *command, char *reply,
+                                   size_t reply_cap, int timeout_ms)
+{
+    char service[8];
+    int fd, rc;
+
+    if (!host || !*host || !command || !reply || reply_cap == 0 ||
+        port <= 0 || port > 65535) {
+        errno = EINVAL;
+        return -1;
+    }
+    snprintf(service, sizeof service, "%d", port);
+    fd = client_connect(host, service, timeout_ms);
+    if (fd < 0)
+        return -1;
+    rc = client_exchange(fd, command, reply, reply_cap);
+    client_close(fd);
+    if (rc != 1)
+        return -1;
+    reply[strcspn(reply, "\r\n")] = '\0';
+    return 0;
+}
+
+static int response_payload(const char *reply, char *payload, size_t cap)
+{
+    const char *body;
+    size_t len;
+
+    if (strncmp(reply, "200 ", 4) != 0)
+        return parse_status(reply);
+    if (!payload || cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    body = reply + 4;
+    len = strlen(body);
+    if (len >= cap) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    memcpy(payload, body, len + 1);
+    return ST_OK;
+}
+
+int client_send_set(const char *host, int port, const char *id,
+                    const char *app_id, const char *token,
+                    const char *key, const char *value, int timeout_ms)
+{
+    char command[PROTO_MAX_LINE];
+    char reply[PROTO_MAX_LINE];
+    int n;
+
+    if (!protocol_field_valid(id) || !protocol_field_valid(app_id) ||
+        !protocol_field_valid(token) || !protocol_field_valid(key) ||
+        !protocol_field_valid(value)) {
+        errno = EINVAL;
+        return -1;
+    }
+    n = snprintf(command, sizeof command, "SET %s %s %s %s %s",
+                 id, app_id, token, key, value);
+    if (n < 0 || (size_t)n >= sizeof command) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (exchange_device_command(host, port, command, reply, sizeof reply,
+                                timeout_ms) < 0)
+        return -1;
+    return parse_status(reply);
+}
+
+int client_get_info(const char *host, int port, const char *id,
+                    const char *app_id, const char *token,
+                    char *info, size_t info_cap, int timeout_ms)
+{
+    char command[PROTO_MAX_LINE];
+    char reply[PROTO_MAX_LINE];
+    int n;
+
+    if (!protocol_field_valid(id) || !protocol_field_valid(app_id) ||
+        !protocol_field_valid(token) || !info || info_cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    n = snprintf(command, sizeof command, "INFO %s %s %s", id, app_id, token);
+    if (n < 0 || (size_t)n >= sizeof command) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (exchange_device_command(host, port, command, reply, sizeof reply,
+                                timeout_ms) < 0)
+        return -1;
+    return response_payload(reply, info, info_cap);
+}
+
+int client_get_stats(const char *host, int port, const char *id,
+                     const char *app_id, const char *token,
+                     const char *period, const char *date,
+                     char *stats, size_t stats_cap, int timeout_ms)
+{
+    char command[PROTO_MAX_LINE];
+    char reply[PROTO_MAX_LINE];
+    int n;
+
+    if (!protocol_field_valid(id) || !protocol_field_valid(app_id) ||
+        !protocol_field_valid(token) || !protocol_field_valid(period) ||
+        !protocol_field_valid(date) || !stats || stats_cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    n = snprintf(command, sizeof command, "STATS %s %s %s %s %s",
+                 id, app_id, token, period, date);
+    if (n < 0 || (size_t)n >= sizeof command) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (exchange_device_command(host, port, command, reply, sizeof reply,
+                                timeout_ms) < 0)
+        return -1;
+    return response_payload(reply, stats, stats_cap);
+}

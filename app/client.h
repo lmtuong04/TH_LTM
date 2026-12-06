@@ -48,4 +48,18 @@ int client_passwd_device(const char *host, int port, const char *id,
                          const char *old_pw, const char *new_pw,
                          int timeout_ms);
 
+/* B11: gửi SET, lấy INFO hoặc STATS. Trả mã trạng thái server; -1 nếu
+ * lỗi đầu vào, mạng hoặc response không hợp lệ. Payload 200 được ghi ra
+ * info/stats tương ứng. */
+int client_send_set(const char *host, int port, const char *id,
+                    const char *app_id, const char *token,
+                    const char *key, const char *value, int timeout_ms);
+int client_get_info(const char *host, int port, const char *id,
+                    const char *app_id, const char *token,
+                    char *info, size_t info_cap, int timeout_ms);
+int client_get_stats(const char *host, int port, const char *id,
+                     const char *app_id, const char *token,
+                     const char *period, const char *date,
+                     char *stats, size_t stats_cap, int timeout_ms);
+
 #endif

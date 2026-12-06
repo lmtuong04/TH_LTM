@@ -32,7 +32,7 @@ static int read_choice(FILE *in, FILE *out)
     if (read_line(in, out, "Chon: ", line, sizeof line) < 0)
         return feof(in) ? -1 : -2;
     choice = strtol(line, &end, 10);
-    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 10) {
+    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 11) {
         fputs("Loi: lua chon khong hop le.\n", out);
         return -2;
     }
@@ -341,6 +341,85 @@ static void change_password_menu(Model *model, FILE *in, FILE *out)
     }
 }
 
+static void control_device_menu(Model *model, FILE *in, FILE *out)
+{
+    DeviceRef *refs[128];
+    char line[32];
+    char value[8];
+    char *end;
+    long pick;
+    int n, choice, rc;
+    const char *key;
+
+    n = collect_refs(model, refs, 128);
+    if (n == 0) {
+        fputs("Chua co thiet bi nao.\n", out);
+        return;
+    }
+    print_refs(refs, n, out);
+    if (read_line(in, out, "Chon so: ", line, sizeof line) < 0)
+        return;
+    pick = strtol(line, &end, 10);
+    if (*line == '\0' || *end != '\0' || pick < 1 || pick > n) {
+        fputs("Loi: lua chon khong hop le.\n", out);
+        return;
+    }
+
+    DeviceRef *ref = refs[pick - 1];
+    if (ref->token[0] == '\0') {
+        fputs("Loi: hay ket noi thiet bi truoc (menu 9).\n", out);
+        return;
+    }
+
+    if (strcmp(ref->type, "light") == 0) {
+        fputs("1. Bat den\n2. Tat den\n0. Quay lai\n", out);
+        choice = read_choice(in, out);
+        if (choice == 1) {
+            key = "power";
+            strcpy(value, "on");
+        } else if (choice == 2) {
+            key = "power";
+            strcpy(value, "off");
+        } else {
+            return;
+        }
+    } else if (strcmp(ref->type, "fan") == 0) {
+        fputs("1. Bat quat\n2. Tat quat\n3. Dat toc do\n0. Quay lai\n", out);
+        choice = read_choice(in, out);
+        if (choice == 1) {
+            key = "power";
+            strcpy(value, "on");
+        } else if (choice == 2) {
+            key = "power";
+            strcpy(value, "off");
+        } else if (choice == 3) {
+            if (read_line(in, out, "Toc do (1-3): ", line, sizeof line) < 0)
+                return;
+            long speed = strtol(line, &end, 10);
+            if (*line == '\0' || *end != '\0' || speed < 1 || speed > 3) {
+                fputs("Loi: toc do phai tu 1 den 3.\n", out);
+                return;
+            }
+            key = "speed";
+            snprintf(value, sizeof value, "%ld", speed);
+        } else {
+            return;
+        }
+    } else {
+        fputs("Loi: hien chi ho tro dieu khien den va quat.\n", out);
+        return;
+    }
+
+    rc = client_send_set(ref->ip, ref->port, ref->id,
+                         model->app_id, ref->token, key, value, 3000);
+    if (rc == ST_OK)
+        fputs("Da cap nhat thiet bi.\n", out);
+    else if (rc > 0)
+        fprintf(out, "Loi: %s\n", proto_status_text(rc));
+    else
+        print_net_error(out);
+}
+
 int ui_menu(Model *model, FILE *in, FILE *out)
 {
     if (!model || !in || !out)
@@ -356,6 +435,7 @@ int ui_menu(Model *model, FILE *in, FILE *out)
               "8. Quet & them thiet bi\n"
               "9. Ket noi thiet bi\n"
               "10. Doi mat khau thiet bi\n"
+              "11. Dieu khien den/quat\n"
               "0. Thoat\n", out);
         int choice = read_choice(in, out);
         switch (choice) {
@@ -390,6 +470,9 @@ int ui_menu(Model *model, FILE *in, FILE *out)
             break;
         case 10:
             change_password_menu(model, in, out);
+            break;
+        case 11:
+            control_device_menu(model, in, out);
             break;
         default:
             if (choice == -1)
