@@ -11,6 +11,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "protocol.h"
+
 struct server_args {
     int listen_fd;
 };
@@ -39,9 +41,41 @@ static void test_invalid_arguments(void)
 {
     CHECK(client_connect(NULL, "50001", 100) == -1);
     CHECK(errno == EINVAL);
+    CHECK(client_connect("", "50001", 100) == -1);
+    CHECK(client_connect("127.0.0.1", NULL, 100) == -1);
     CHECK(client_connect("127.0.0.1", "", 100) == -1);
     CHECK(client_set_recv_timeout(-1, 100) == -1);
+    CHECK(client_set_recv_timeout(0, -1) == -1);
     CHECK(client_send(-1, "PING") == -1);
+    CHECK(client_send(1, NULL) == -1);
+    CHECK(client_send(1, "") == -1);
+    CHECK(client_recv(-1, (char[8]){0}, 8) == -1);
+    CHECK(client_recv(1, NULL, 8) == -1);
+    CHECK(client_recv(1, (char[8]){0}, 0) == -1);
+    CHECK(client_exchange(-1, "PING", (char[8]){0}, 8) == -1);
+    client_close(-1);
+
+    CHECK(client_connect("not a valid host", "80", 100) == -1);
+    CHECK(client_connect("127.0.0.1", "1", 100) == -1);
+}
+
+static void test_send_framing_edges(void)
+{
+    int sv[2];
+    char received[32];
+    char oversized[PROTO_MAX_LINE + 1];
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(client_send(sv[0], "PING\n") == 0);
+    CHECK(recv(sv[1], received, sizeof received, 0) == 5);
+    CHECK(memcmp(received, "PING\n", 5) == 0);
+    close(sv[0]);
+    close(sv[1]);
+
+    memset(oversized, 'x', sizeof oversized - 1);
+    oversized[sizeof oversized - 1] = '\0';
+    CHECK(client_send(1, oversized) == -1);
+    CHECK(errno == EMSGSIZE);
 }
 
 static void test_tcp_exchange(void)
@@ -121,6 +155,7 @@ static void test_recv_timeout(void)
 int main(void)
 {
     RUN(test_invalid_arguments);
+    RUN(test_send_framing_edges);
     RUN(test_tcp_exchange);
     RUN(test_recv_timeout);
     return TEST_DONE();
