@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "hw.h"
 #include "protocol.h"
 
 int udp_open(int port)
@@ -206,6 +207,39 @@ static int cmd_info(TcpClient *c, char **argv)
     return send_line(c->fd, "200 %s", desc) == 0 ? 1 : 0;
 }
 
+/* SET <device_id> <app_id> <token> <key> <value> -> 200 power=<watts> */
+static int cmd_set(TcpClient *c, char **argv)
+{
+    Device *d;
+    int status;
+
+    d = find_device(c->list, argv[1]);
+    if (!d)
+        return reply(c->fd, ST_NOT_FOUND) ? 1 : 0;
+    if (!auth_check(c->auth, argv[2], argv[3]))
+        return reply(c->fd, ST_FORBIDDEN) ? 1 : 0;
+
+    status = device_set(d, argv[4], argv[5]);
+    if (status != ST_OK)
+        return reply(c->fd, status) ? 1 : 0;
+
+    switch (d->type) {
+    case DEV_LIGHT:
+        hw_light(d);
+        break;
+    case DEV_FAN:
+        hw_fan(d);
+        break;
+    case DEV_AC:
+        hw_ac(d);
+        break;
+    default:
+        return reply(c->fd, ST_INVALID_VALUE) ? 1 : 0;
+    }
+
+    return send_line(c->fd, "200 power=%d", d->power_w) == 0 ? 1 : 0;
+}
+
 /* PASSWD <device_id> <app_id> <token> <old> <new>
  * -> 200 | 401 (old sai) | 403 | 404 | 422 | 500 (không ghi được conf)
  * Đổi xong huỷ mọi token của app_id -> client phải CONNECT lại. */
@@ -251,12 +285,17 @@ int tcp_handle_command(TcpClient *c, char *line)
             return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
         return cmd_info(c, argv);
     }
+    if (strcmp(argv[0], "SET") == 0) {
+        if (argc != 6)
+            return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
+        return cmd_set(c, argv);
+    }
     if (strcmp(argv[0], "PASSWD") == 0) {
         if (argc != 6)
             return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
         return cmd_passwd(c, argv);
     }
-    /* TODO A11: SET/STATS/TIMER */
+    /* TODO: STATS/TIMER */
     return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
 }
 
