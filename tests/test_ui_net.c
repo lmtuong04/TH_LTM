@@ -12,6 +12,8 @@
 #include <unistd.h>
 
 #include "auth.h"
+#include "client.h"
+#include "hw.h"
 #include "protocol.h"
 #include "server.h"
 
@@ -201,6 +203,108 @@ static void test_menu_network_errors(void)
     model_free(&model);
 }
 
+static void test_menu_controls_light_and_fan(void)
+{
+    static Device devs[2];
+    DeviceList list = { devs, 2 };
+    AuthTable auth;
+    TcpServer srv;
+    Model model;
+    House *house;
+    Room *room;
+    FILE *hw_output = tmpfile();
+    char output[8192] = {0};
+    char token[MODEL_TOKEN_LEN];
+    int port;
+    const char *script =
+        "11\n1\n1\n"
+        "11\n2\n3\n2\n"
+        "11\n2\n1\n"
+        "11\n2\n3\n4\n"
+        "0\n";
+    const char *followup_script =
+        "11\n1\n2\n"
+        "11\n2\n2\n"
+        "11\n1\n0\n"
+        "11\n2\n0\n"
+        "11\n3\n0\n";
+
+    CHECK(hw_output != NULL);
+    if (!hw_output)
+        return;
+    devs[0] = make_dev();
+    devs[1] = make_dev();
+    devs[1].type = DEV_FAN;
+    snprintf(devs[1].id, sizeof devs[1].id, "FAN-01");
+    snprintf(devs[1].name, sizeof devs[1].name, "Quat");
+    devs[1].fan_speed = 1;
+    auth_table_init(&auth);
+    hw_init(&list);
+    hw_set_output(hw_output);
+    CHECK(tcp_server_start(&srv, &list, &auth, NULL, 0) == 0);
+    port = bound_port(srv.fd);
+
+    CHECK(client_connect_device("127.0.0.1", port, "LIGHT-01",
+                                "apptest", "1234", token, sizeof token,
+                                1000) == ST_OK);
+    model_init(&model);
+    strcpy(model.app_id, "apptest");
+    house = model_add_house(&model, "Nha");
+    room = house_add_room(house, "Phong");
+    {
+        DeviceRef light = {0};
+        DeviceRef fan = {0};
+        DeviceRef ac = {0};
+
+        snprintf(light.id, sizeof light.id, "LIGHT-01");
+        snprintf(light.type, sizeof light.type, "light");
+        snprintf(light.ip, sizeof light.ip, "127.0.0.1");
+        light.port = port;
+        snprintf(light.token, sizeof light.token, "%s", token);
+        snprintf(fan.id, sizeof fan.id, "FAN-01");
+        snprintf(fan.type, sizeof fan.type, "fan");
+        snprintf(fan.ip, sizeof fan.ip, "127.0.0.1");
+        fan.port = port;
+        snprintf(fan.token, sizeof fan.token, "%s", token);
+        snprintf(ac.id, sizeof ac.id, "AC-01");
+        snprintf(ac.type, sizeof ac.type, "ac");
+        snprintf(ac.ip, sizeof ac.ip, "127.0.0.1");
+        ac.port = port;
+        snprintf(ac.token, sizeof ac.token, "%s", token);
+        CHECK(room_add_device(room, &light) != NULL);
+        CHECK(room_add_device(room, &fan) != NULL);
+        CHECK(room_add_device(room, &ac) != NULL);
+    }
+
+    CHECK(run_menu(&model, script, output, sizeof output) == 0);
+    CHECK(devs[0].on == 1 && devs[0].power_w == DEV_LIGHT_W);
+    CHECK(devs[1].on == 1 && devs[1].fan_speed == 2 &&
+          devs[1].power_w == DEV_FAN_W2);
+    CHECK(strstr(output, "Da cap nhat thiet bi.") != NULL);
+    CHECK(strstr(output, "toc do phai tu 1 den 3") != NULL);
+
+    CHECK(run_menu(&model, followup_script, output, sizeof output) == 0);
+    CHECK(devs[0].on == 0 && devs[0].power_w == 0);
+    CHECK(devs[1].on == 0 && devs[1].power_w == 0);
+    CHECK(strstr(output, "chi ho tro dieu khien den va quat") != NULL);
+
+    CHECK(run_menu(&model, "11\nx\n0\n", output, sizeof output) == 0);
+    CHECK(strstr(output, "lua chon khong hop le") != NULL);
+
+    snprintf(room->devices[1].token, sizeof room->devices[1].token, "bad");
+    CHECK(run_menu(&model, "11\n2\n1\n0\n", output, sizeof output) == 0);
+    CHECK(strstr(output, "FORBIDDEN") != NULL);
+
+    room->devices[1].token[0] = '\0';
+    CHECK(run_menu(&model, "11\n2\n0\n", output, sizeof output) == 0);
+    CHECK(strstr(output, "hay ket noi thiet bi truoc") != NULL);
+
+    tcp_server_stop(&srv);
+    hw_close();
+    fclose(hw_output);
+    model_free(&model);
+}
+
 /* B9: menu 10 doi mat khau -> token bi xoa, phai ket noi lai. */
 static void test_menu_passwd(void)
 {
@@ -263,6 +367,7 @@ int main(void)
     RUN(test_menu_connect);
     RUN(test_menu_device_selection_errors);
     RUN(test_menu_network_errors);
+    RUN(test_menu_controls_light_and_fan);
     RUN(test_menu_passwd);
     return TEST_DONE();
 }

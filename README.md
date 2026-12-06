@@ -31,10 +31,15 @@ và được giữ nguyên khi đọc/ghi lại model.
 
 Chạy `build/smarthome_app` để mở menu quản lý nhà/phòng. Dữ liệu được lưu vào
 `app.dat` khi thoát; menu nhận lựa chọn và tên qua `fgets`.
+Menu 11 điều khiển bật/tắt đèn và quạt, đồng thời đặt tốc độ quạt từ 1 đến 3;
+thiết bị cần được kết nối trước ở menu 9. Điều hòa chưa được hỗ trợ trong menu
+điều khiển này.
 
 TCP client B4 nằm trong `app/client.c`: `client_connect()` dùng `getaddrinfo`
 và đặt timeout nhận dữ liệu bằng `SO_RCVTIMEO`; `client_send()`,
 `client_recv()` và `client_exchange()` gửi/nhận một dòng theo giao thức.
+Các API B11 `client_send_set()`, `client_get_info()` và `client_get_stats()`
+hỗ trợ lệnh điều khiển, thông tin thiết bị và thống kê.
 
 ## Cấu trúc
 
