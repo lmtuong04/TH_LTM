@@ -3,12 +3,15 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <math.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hw.h"
@@ -101,6 +104,123 @@ static void test_handle_command_unit(void)
 
     close(sv[0]);
     close(sv[1]);
+}
+
+static void test_stats_command(void)
+{
+    static Device devs[1];
+    DeviceList list = { devs, 1 };
+    AuthTable auth;
+    TcpClient c;
+    char token[AUTH_TOKEN_LEN + 1];
+    char line[PROTO_MAX_LINE];
+    char reply[128];
+    int sv[2];
+
+    devs[0] = make_dev(DEV_LIGHT, "LIGHT-01");
+    auth_table_init(&auth);
+    CHECK(auth_issue(&auth, "app-x", token, sizeof token) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    c.fd = sv[0];
+    c.list = &list;
+    c.auth = &auth;
+    c.conf_path = NULL;
+
+    /* STATS đúng -> 200 hours=.. kwh=.. (máy mới bật nên ~0) */
+    snprintf(line, sizeof line, "STATS LIGHT-01 app-x %s DAY 2026-01-10",
+             token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK(strncmp(reply, "200 hours=", 10) == 0);
+    CHECK(strstr(reply, "kwh=") != NULL);
+
+    /* period sai -> 422; key sai định dạng -> 422 */
+    snprintf(line, sizeof line, "STATS LIGHT-01 app-x %s WEEK 2026-01-10",
+             token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "422 INVALID_VALUE");
+
+    snprintf(line, sizeof line, "STATS LIGHT-01 app-x %s DAY 10/01/2026",
+             token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "422 INVALID_VALUE");
+
+    /* thiếu trường -> 400; token sai -> 403; device thiếu -> 404 */
+    {
+        char l2[] = "STATS LIGHT-01 app-x";
+        CHECK(tcp_handle_command(&c, l2) == 1);
+    }
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "400 BAD_REQUEST");
+
+    snprintf(line, sizeof line, "STATS LIGHT-01 app-x %s DAY 2026-01-10",
+             "0");
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "403 FORBIDDEN");
+
+    snprintf(line, sizeof line, "STATS NOPE app-x %s DAY 2026-01-10",
+             token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "404 NOT_FOUND");
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* A14: 2 luồng SET liên tục cùng 1 Device -> mutex giữ số liệu không lệch. */
+typedef struct {
+    Device *d;
+    int     id;
+} HammerArg;
+
+static void *hammer_set(void *p)
+{
+    HammerArg *a = p;
+    int i;
+
+    for (i = 0; i < 300; i++) {
+        pthread_mutex_lock(&a->d->lock);
+        energy_meter_update(&a->d->meter, (double)a->d->power_w,
+                            time(NULL));
+        device_set(a->d, "power", (i + a->id) % 2 ? "on" : "off");
+        pthread_mutex_unlock(&a->d->lock);
+    }
+    return NULL;
+}
+
+static void test_concurrent_set(void)
+{
+    static Device d;
+    pthread_t t1, t2;
+    HammerArg a1 = { &d, 0 }, a2 = { &d, 1 };
+
+    memset(&d, 0, sizeof d);
+    d.type = DEV_LIGHT;
+    snprintf(d.id, sizeof d.id, "LIGHT-01");
+    pthread_mutex_init(&d.lock, NULL);
+
+    CHECK(pthread_create(&t1, NULL, hammer_set, &a1) == 0);
+    CHECK(pthread_create(&t2, NULL, hammer_set, &a2) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+
+    /* số liệu không âm, không NaN, ngày lịch sử hợp lệ */
+    CHECK(d.meter.total_wh >= 0.0);
+    CHECK(d.meter.total_sec_on >= 0.0);
+    CHECK(d.meter.cur.wh >= 0.0);
+    CHECK(d.meter.cur.sec_on >= 0.0);
+    CHECK(!isnan(d.meter.total_wh));
+    CHECK(!isnan(d.meter.cur.wh));
+    CHECK(d.meter.ndays <= d.meter.cap);
+    CHECK(d.on == 0 || d.on == 1);
+    CHECK(d.power_w == 0 || d.power_w == DEV_LIGHT_W);
+
+    energy_meter_free(&d.meter);
+    pthread_mutex_destroy(&d.lock);
 }
 
 static void test_two_clients(void)
@@ -265,6 +385,8 @@ static void test_set_over_loopback(void)
 int main(void)
 {
     RUN(test_handle_command_unit);
+    RUN(test_stats_command);
+    RUN(test_concurrent_set);
     RUN(test_two_clients);
     RUN(test_set_over_loopback);
     return TEST_DONE();

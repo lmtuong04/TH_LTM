@@ -107,7 +107,10 @@ Device *config_load(const char *path, size_t *n_out)
                 goto fail;
             devs = tmp;
         }
-        devs[n++] = d;
+        devs[n] = d;
+        pthread_mutex_init(&devs[n].lock, NULL);
+        energy_meter_init(&devs[n].meter, time(NULL));
+        n++;
     }
 
     fclose(f);

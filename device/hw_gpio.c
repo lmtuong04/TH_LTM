@@ -1,19 +1,27 @@
-/* Bản GPIO của lớp phần cứng: chạy trên Raspberry Pi với libgpiod (v2 API).
+/* Bản GPIO của lớp phần cứng: chạy trên Raspberry Pi với libgpiod (v2 API)
+ * + PWM qua /sys/class/pwm cho quạt (A15).
  * Build: make HW=gpio   (cần libgpiod-dev; trên laptop/CI dùng bản console)
  *
  * Cách map chân (theo devices.conf, số BCM, gpiochip0):
  *   light : gpio[0]        -> LED đèn        (on = sáng)
- *   fan   : gpio[0]        -> LED/PWM quạt   (on = chạy; PWM tinh chỉnh ở A13)
- *   ac    : gpio[0..2]     -> LED cool/heat/dry (bật đúng mode khi on)
+ *   fan   : gpio[0]        -> chân PWM       (12/18 -> pwm0, 13/19 -> pwm1,
+ *                                              duty theo hw_fan_duty_percent)
+ *   ac    : gpio[0..2]     -> LED RGB R/G/B  (màu theo hw_ac_color)
  */
 #include "hw.h"
 
+#include <fcntl.h>
 #include <gpiod.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
-#define GPIO_CHIP   "/dev/gpiochip0"
-#define MAX_HW_DEVS 64
+#include "hw_map.h"
+
+#define GPIO_CHIP    "/dev/gpiochip0"
+#define PWM_CHIP     "/sys/class/pwm/pwmchip0"
+#define PWM_PERIOD   "1000000"      /* ns -> 1 kHz */
+#define MAX_HW_DEVS  64
 
 typedef struct {
     const char *id;                     /* để đối chiếu khi hw_* được gọi */
@@ -73,6 +81,63 @@ fail:
     return NULL;
 }
 
+/* ---- PWM quạt qua sysfs (A15) ------------------------------------------- */
+
+/* Số BCM -> kênh PWM của pwmchip0 (Pi 3/4). -1 nếu chân không phải PWM. */
+static int pwm_channel_for_gpio(int gpio)
+{
+    if (gpio == 12 || gpio == 18)
+        return 0;
+    if (gpio == 13 || gpio == 19)
+        return 1;
+    return -1;
+}
+
+static int pwm_write(int ch, const char *attr, const char *val)
+{
+    char path[160];
+    int fd, rc;
+
+    snprintf(path, sizeof path, PWM_CHIP "/pwm%d/%s", ch, attr);
+    fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return -1;
+    rc = (int)write(fd, val, strlen(val));
+    close(fd);
+    return rc < 0 ? -1 : 0;
+}
+
+static int pwm_ready[2];
+
+/* Export + đặt period/enable 1 lần cho mỗi kênh. Trả 0 ok. */
+static int pwm_ensure(int ch)
+{
+    char path[160], num[4];
+    int fd;
+
+    if (ch < 0 || ch > 1 || pwm_ready[ch])
+        return ch >= 0 && ch <= 1 ? 0 : -1;
+
+    snprintf(path, sizeof path, PWM_CHIP "/pwm%d", ch);
+    if (access(path, F_OK) != 0) {
+        snprintf(path, sizeof path, PWM_CHIP "/export");
+        snprintf(num, sizeof num, "%d", ch);
+        fd = open(path, O_WRONLY);
+        if (fd < 0)
+            return -1;
+        if (write(fd, num, strlen(num)) < 0) {
+            close(fd);
+            return -1;
+        }
+        close(fd);
+    }
+    if (pwm_write(ch, "period", PWM_PERIOD) != 0 ||
+        pwm_write(ch, "enable", "1") != 0)
+        return -1;
+    pwm_ready[ch] = 1;
+    return 0;
+}
+
 static HwDev *find_hw(const char *id)
 {
     int i;
@@ -113,6 +178,10 @@ int hw_init(const DeviceList *list)
             int pins[DEV_GPIO_MAX];
             int n = 0;
 
+            /* quạt điều khiển qua PWM sysfs, không xin dòng GPIO */
+            if (d->type == DEV_FAN)
+                continue;
+
             for (j = 0; j < DEV_GPIO_MAX; j++)
                 if (d->gpio[j] >= 0)
                     pins[n++] = d->gpio[j];
@@ -151,17 +220,32 @@ void hw_light(const Device *d)
 
 void hw_fan(const Device *d)
 {
-    /* TODO A13: PWM theo fan_speed thay cho bật/tắt */
-    hw_apply(d, d->on, 0, 0);
+    int ch = d->gpio[0] >= 0 ? pwm_channel_for_gpio(d->gpio[0]) : -1;
+    int pct = hw_fan_duty_percent(d->on, d->fan_speed);
+    char duty[16];
+
+    if (ch < 0 || pwm_ensure(ch) != 0) {
+        fprintf(stderr, "hw_gpio: %s khong co PWM (gpio %d)\n",
+                d->id, d->gpio[0]);
+        return;
+    }
+    /* period = 1000000 ns -> duty_cycle = pct * 10000 ns */
+    snprintf(duty, sizeof duty, "%d", pct * 10000);
+    pwm_write(ch, "duty_cycle", duty);
 }
 
 void hw_ac(const Device *d)
 {
-    /* gpio[0]=cool, gpio[1]=heat, gpio[2]=dry: sáng đúng mode khi on */
-    hw_apply(d,
-             d->on && d->ac_mode == AC_COOL,
-             d->on && d->ac_mode == AC_HEAT,
-             d->on && d->ac_mode == AC_DRY);
+    /* gpio[0..2] = LED RGB R/G/B, màu theo chế độ (hw_ac_color) */
+    HwDev *h = find_hw(d->id);
+    int rgb[3];
+
+    hw_ac_color(d->on, d->ac_mode, rgb);
+    if (!h)
+        return;
+    set_pin(h, 0, rgb[0]);
+    set_pin(h, 1, rgb[1]);
+    set_pin(h, 2, rgb[2]);
 }
 
 void hw_set_output(FILE *out)

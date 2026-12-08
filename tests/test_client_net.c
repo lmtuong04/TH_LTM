@@ -318,9 +318,10 @@ static void test_control_client_api(void)
     CHECK(client_get_info("127.0.0.1", 1, "FAN-01", "app-test",
                           token, info, sizeof info, 1000) == -1);
 
+    /* STATS đã được implement (A13): ngày không có số liệu vẫn trả 200 */
     CHECK(client_get_stats("127.0.0.1", port, "FAN-01", "app-test",
                            token, "DAY", "2026-12-06", stats, sizeof stats,
-                           1000) == ST_BAD_REQUEST);
+                           1000) == ST_OK);
     CHECK(client_get_stats("127.0.0.1", 0, "FAN-01", "app-test",
                            token, "DAY", "2026-12-06", stats, sizeof stats,
                            1000) == -1);

@@ -62,7 +62,8 @@ int tcp_open(int port);
 
 /* Phân lệnh 1 dòng (đã bỏ '\n'). Trả 1: client còn tiếp tục;
  * 0: ngắt kết nối (QUIT) hoặc lỗi gửi.
- * A8: CONNECT + INFO (kiểm token). A9: PASSWD. A11: SET/STATS/TIMER. */
+ * A8: CONNECT + INFO (kiểm token). A9: PASSWD. A11: SET.
+ * A13-A14: STATS (giờ/kWh theo ngày/tháng/năm) + mutex từng thiết bị. */
 int tcp_handle_command(TcpClient *c, char *line);
 
 /* Mở socket + tạo luồng accept. 0 ok, -1 lỗi. conf_path truyền xuống
