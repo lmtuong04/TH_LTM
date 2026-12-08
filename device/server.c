@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "config.h"
@@ -197,21 +198,27 @@ static int cmd_info(TcpClient *c, char **argv)
 {
     Device *d;
     char desc[192];
+    int rc;
 
     d = find_device(c->list, argv[1]);
     if (!d)
         return reply(c->fd, ST_NOT_FOUND) ? 1 : 0;
     if (!auth_check(c->auth, argv[2], argv[3]))
         return reply(c->fd, ST_FORBIDDEN) ? 1 : 0;
+    pthread_mutex_lock(&d->lock);
     device_to_string(d, desc, sizeof desc);
-    return send_line(c->fd, "200 %s", desc) == 0 ? 1 : 0;
+    pthread_mutex_unlock(&d->lock);
+    rc = send_line(c->fd, "200 %s", desc);
+    return rc == 0 ? 1 : 0;
 }
 
-/* SET <device_id> <app_id> <token> <key> <value> -> 200 power=<watts> */
+/* SET <device_id> <app_id> <token> <key> <value> -> 200 power=<watts>
+ * Thứ tự bắt buộc (PLAN_2): tính điện năng theo công suất CŨ trong
+ * khoảng [lần trước, now) -> device_set() đặt công suất mới -> hw_*(). */
 static int cmd_set(TcpClient *c, char **argv)
 {
     Device *d;
-    int status;
+    int status, power;
 
     d = find_device(c->list, argv[1]);
     if (!d)
@@ -219,25 +226,48 @@ static int cmd_set(TcpClient *c, char **argv)
     if (!auth_check(c->auth, argv[2], argv[3]))
         return reply(c->fd, ST_FORBIDDEN) ? 1 : 0;
 
+    pthread_mutex_lock(&d->lock);
+    energy_meter_update(&d->meter, (double)d->power_w, time(NULL));
     status = device_set(d, argv[4], argv[5]);
+    if (status == ST_OK) {
+        switch (d->type) {
+        case DEV_LIGHT: hw_light(d); break;
+        case DEV_FAN:   hw_fan(d);   break;
+        case DEV_AC:    hw_ac(d);    break;
+        default:        status = ST_INVALID_VALUE; break;
+        }
+    }
+    power = d->power_w;
+    pthread_mutex_unlock(&d->lock);
+
     if (status != ST_OK)
         return reply(c->fd, status) ? 1 : 0;
+    return send_line(c->fd, "200 power=%d", power) == 0 ? 1 : 0;
+}
 
-    switch (d->type) {
-    case DEV_LIGHT:
-        hw_light(d);
-        break;
-    case DEV_FAN:
-        hw_fan(d);
-        break;
-    case DEV_AC:
-        hw_ac(d);
-        break;
-    default:
+/* STATS <device_id> <app_id> <token> <DAY|MONTH|YEAR> <key>
+ * -> 200 hours=<h> kwh=<k> | 400 | 403 | 404 | 422 */
+static int cmd_stats(TcpClient *c, char **argv)
+{
+    Device *d;
+    double hours, kwh;
+    int rc;
+
+    d = find_device(c->list, argv[1]);
+    if (!d)
+        return reply(c->fd, ST_NOT_FOUND) ? 1 : 0;
+    if (!auth_check(c->auth, argv[2], argv[3]))
+        return reply(c->fd, ST_FORBIDDEN) ? 1 : 0;
+
+    pthread_mutex_lock(&d->lock);
+    energy_meter_update(&d->meter, (double)d->power_w, time(NULL));
+    rc = energy_stats(&d->meter, argv[4], argv[5], &hours, &kwh);
+    pthread_mutex_unlock(&d->lock);
+
+    if (rc != 0)
         return reply(c->fd, ST_INVALID_VALUE) ? 1 : 0;
-    }
-
-    return send_line(c->fd, "200 power=%d", d->power_w) == 0 ? 1 : 0;
+    return send_line(c->fd, "200 hours=%.2f kwh=%.3f", hours, kwh) == 0
+           ? 1 : 0;
 }
 
 /* PASSWD <device_id> <app_id> <token> <old> <new>
@@ -253,12 +283,18 @@ static int cmd_passwd(TcpClient *c, char **argv)
         return reply(c->fd, ST_NOT_FOUND) ? 1 : 0;
     if (!auth_check(c->auth, argv[2], argv[3]))
         return reply(c->fd, ST_FORBIDDEN) ? 1 : 0;
-    if (strcmp(d->password, argv[4]) != 0)
+    pthread_mutex_lock(&d->lock);
+    if (strcmp(d->password, argv[4]) != 0) {
+        pthread_mutex_unlock(&d->lock);
         return reply(c->fd, ST_AUTH_FAILED) ? 1 : 0;
-    if (strlen(nw) >= DEV_PASSWD_LEN)
+    }
+    if (strlen(nw) >= DEV_PASSWD_LEN) {
+        pthread_mutex_unlock(&d->lock);
         return reply(c->fd, ST_INVALID_VALUE) ? 1 : 0;
+    }
 
     snprintf(d->password, sizeof d->password, "%s", nw);
+    pthread_mutex_unlock(&d->lock);
     auth_revoke_app(c->auth, argv[2]);
 
     if (c->conf_path && config_save(c->conf_path, c->list) != 0)
@@ -295,7 +331,12 @@ int tcp_handle_command(TcpClient *c, char *line)
             return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
         return cmd_passwd(c, argv);
     }
-    /* TODO: STATS/TIMER */
+    if (strcmp(argv[0], "STATS") == 0) {
+        if (argc != 6)
+            return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
+        return cmd_stats(c, argv);
+    }
+    /* TODO: TIMER */
     return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
 }
 

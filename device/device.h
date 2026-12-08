@@ -3,8 +3,11 @@
 #ifndef DEVICE_H
 #define DEVICE_H
 
+#include <pthread.h>
 #include <stddef.h>
+#include <time.h>
 
+#include "energy.h"
 #include "protocol.h"
 
 #define DEV_ID_LEN     32
@@ -37,6 +40,8 @@ typedef struct {
     int         ac_temp;            /* 18..30 °C, chỉ dùng cho điều hòa */
     int         power_w;            /* công suất giả định hiện tại */
     char        password[DEV_PASSWD_LEN];
+    EnergyMeter meter;              /* đồng hồ điện + giờ hoạt động (A12-A13) */
+    pthread_mutex_t lock;           /* bảo vệ meter + trạng thái (A14) */
 } Device;
 
 /* Tính lại power_w theo trạng thái hiện tại của d rồi gán vào d->power_w.
