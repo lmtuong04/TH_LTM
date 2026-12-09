@@ -5,8 +5,13 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* B14: giá điện ước tính (đồng/kWh). Đề cho phép bậc thang nhưng không
+ * bắt buộc -> dùng giá phẳng, đủ để in "ước tính tiền điện". */
+#define ELECTRICITY_PRICE_VND 1800.0
 
 static int read_line(FILE *in, FILE *out, const char *prompt,
                      char *buffer, size_t size)
@@ -33,7 +38,7 @@ static int read_choice(FILE *in, FILE *out)
     if (read_line(in, out, "Chon: ", line, sizeof line) < 0)
         return feof(in) ? -1 : -2;
     choice = strtol(line, &end, 10);
-    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 12) {
+    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 13) {
         fputs("Loi: lua chon khong hop le.\n", out);
         return -2;
     }
@@ -512,6 +517,76 @@ static void show_device_details_menu(Model *model, FILE *in, FILE *out)
     }
 }
 
+/* B14: chọn thiết bị -> chọn kỳ DAY/MONTH/YEAR -> nhập key -> STATS
+ * -> in giờ hoạt động, kWh và tiền điện ước tính. */
+static void stats_menu(Model *model, FILE *in, FILE *out)
+{
+    DeviceRef *refs[128];
+    char line[64], stats[128], period[8], key[16];
+    char *end;
+    long pick;
+    int n, rc, pchoice;
+    double hours, kwh, cost;
+
+    n = collect_refs(model, refs, 128);
+    if (n == 0) {
+        fputs("Chua co thiet bi nao.\n", out);
+        return;
+    }
+    print_refs(refs, n, out);
+    if (read_line(in, out, "Chon so: ", line, sizeof line) < 0)
+        return;
+    pick = strtol(line, &end, 10);
+    if (*line == '\0' || *end != '\0' || pick < 1 || pick > n) {
+        fputs("Loi: lua chon khong hop le.\n", out);
+        return;
+    }
+
+    DeviceRef *ref = refs[pick - 1];
+    if (ref->token[0] == '\0') {
+        fputs("Loi: hay ket noi thiet bi truoc (menu 9).\n", out);
+        return;
+    }
+
+    fputs("Ky thong ke:\n1. Ngay (YYYY-MM-DD)\n2. Thang (YYYY-MM)\n"
+          "3. Nam (YYYY)\n0. Quay lai\n", out);
+    pchoice = read_choice(in, out);
+    if (pchoice == 1)
+        snprintf(period, sizeof period, "DAY");
+    else if (pchoice == 2)
+        snprintf(period, sizeof period, "MONTH");
+    else if (pchoice == 3)
+        snprintf(period, sizeof period, "YEAR");
+    else
+        return;
+
+    {
+        char prompt[64];
+        snprintf(prompt, sizeof prompt, "Nhap key %s: ", period);
+        if (read_line(in, out, prompt, key, sizeof key) < 0)
+            return;
+    }
+
+    rc = client_get_stats(ref->ip, ref->port, ref->id, model->app_id,
+                          ref->token, period, key, stats, sizeof stats, 3000);
+    if (rc == ST_OK) {
+        if (sscanf(stats, "hours=%lf kwh=%lf", &hours, &kwh) != 2 ||
+            !isfinite(hours) || !isfinite(kwh) || hours < 0 || kwh < 0) {
+            fputs("Loi: du lieu thong ke khong hop le.\n", out);
+            return;
+        }
+        cost = kwh * ELECTRICITY_PRICE_VND;
+        fprintf(out, "Thoi gian hoat dong: %.2f gio\n", hours);
+        fprintf(out, "Dien nang uoc tinh:  %.3f kWh\n", kwh);
+        fprintf(out, "Tien dien (gia %d d/kWh): %.0f VND\n",
+                (int)ELECTRICITY_PRICE_VND, cost);
+    } else if (rc > 0) {
+        fprintf(out, "Loi: %s\n", proto_status_text(rc));
+    } else {
+        print_net_error(out);
+    }
+}
+
 int ui_menu(Model *model, FILE *in, FILE *out)
 {
     if (!model || !in || !out)
@@ -529,6 +604,7 @@ int ui_menu(Model *model, FILE *in, FILE *out)
               "10. Doi mat khau thiet bi\n"
               "11. Dieu khien den/quat\n"
               "12. Xem chi tiet thiet bi\n"
+              "13. Thong ke dien nang\n"
               "0. Thoat\n", out);
         int choice = read_choice(in, out);
         switch (choice) {
@@ -569,6 +645,9 @@ int ui_menu(Model *model, FILE *in, FILE *out)
             break;
         case 12:
             show_device_details_menu(model, in, out);
+            break;
+        case 13:
+            stats_menu(model, in, out);
             break;
         default:
             if (choice == -1)
