@@ -10,6 +10,8 @@
 #include "auth.h"
 #include "device.h"
 
+#define TCP_WORKERS 16       /* số luồng worker phục vụ client (A19) */
+
 /* 1 tiến trình UDP discovery: socket + luồng recvfrom. */
 typedef struct {
     int          fd;        /* -1 khi chưa mở/đã đóng */
@@ -39,25 +41,39 @@ void udp_server_stop(UdpServer *srv);
 
 /* ---- TCP :50001 --------------------------------------------------------- */
 
-/* 1 tiến trình TCP: socket listen + luồng accept; mỗi client 1 luồng con. */
-typedef struct {
-    int          fd;        /* listen socket, -1 khi chưa mở/đã đóng */
-    pthread_t    thread;
-    volatile int running;
-    const DeviceList *list;
-    AuthTable *auth;
-    const char *conf_path;
-} TcpServer;
-
 /* Ngữ cảnh 1 kết nối client: socket + bảng thiết bị + bảng token. */
 typedef struct {
     int fd;
     const DeviceList *list;
     AuthTable *auth;
     const char *conf_path;  /* devices.conf để PASSWD ghi lại; NULL = không lưu */
+    char token[AUTH_TOKEN_LEN + 1];  /* token đã cấp cho kết nối này (rỗng = chưa CONNECT) */
 } TcpClient;
 
-/* Mở socket TCP listen (SO_REUSEADDR, backlog 16). Trả fd hoặc -1. */
+/* 1 tiến trình TCP: socket listen + luồng accept đẩy client vào hàng
+ * đợi; TCP_WORKERS luồng worker xử lý (A19: thread pool thay vì
+ * 1 luồng/client -> giới hạn số luồng, chịu tải tốt hơn). */
+typedef struct TcpJob {
+    TcpClient *client;
+    struct TcpJob *next;
+} TcpJob;
+
+typedef struct {
+    int          fd;        /* listen socket, -1 khi chưa mở/đã đóng */
+    pthread_t    thread;    /* luồng accept */
+    volatile int running;
+    const DeviceList *list;
+    AuthTable *auth;
+    const char *conf_path;
+    /* hàng đợi client chờ worker */
+    pthread_mutex_t qlock;
+    pthread_cond_t  qcv;
+    TcpJob         *head, *tail;
+    pthread_t       workers[TCP_WORKERS];
+    int             nworkers;
+} TcpServer;
+
+/* Mở socket TCP listen (SO_REUSEADDR, backlog 128). Trả fd hoặc -1. */
 int tcp_open(int port);
 
 /* Phân lệnh 1 dòng (đã bỏ '\n'). Trả 1: client còn tiếp tục;

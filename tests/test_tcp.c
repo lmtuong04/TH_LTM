@@ -223,6 +223,84 @@ static void test_concurrent_set(void)
     pthread_mutex_destroy(&d.lock);
 }
 
+/* A16+A17: TIMER ON/OFF/CANCEL, sai số giây -> 422; CONNECT sai mk
+ * 5 lần -> 429 LOCKED và khoá cả mật khẩu đúng. */
+static void test_timer_and_lock(void)
+{
+    static Device devs[1];
+    DeviceList list = { devs, 1 };
+    AuthTable auth;
+    TcpClient c;
+    char token[AUTH_TOKEN_LEN + 1];
+    char line[PROTO_MAX_LINE];
+    char reply[128];
+    int sv[2], i;
+    time_t before;
+
+    devs[0] = make_dev(DEV_LIGHT, "LIGHT-01");
+    snprintf(devs[0].password, sizeof devs[0].password, "1234");
+    auth_table_init(&auth);
+    CHECK(auth_issue(&auth, "app-x", token, sizeof token) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    c.fd = sv[0];
+    c.list = &list;
+    c.auth = &auth;
+    c.conf_path = NULL;
+
+    /* TIMER ON 60 -> 200 OK + timer_at được đặt */
+    before = time(NULL);
+    snprintf(line, sizeof line, "TIMER LIGHT-01 app-x %s ON 60", token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "200 OK");
+    CHECK(devs[0].timer_at >= before + 59);
+    CHECK(devs[0].timer_action == 1);
+
+    /* CANCEL -> 200 OK + xoá lịch */
+    snprintf(line, sizeof line, "TIMER LIGHT-01 app-x %s CANCEL", token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "200 OK");
+    CHECK(devs[0].timer_at == 0);
+
+    /* OFF 0 -> 422; action lạ -> 400; token sai -> 403 */
+    snprintf(line, sizeof line, "TIMER LIGHT-01 app-x %s OFF 0", token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "422 INVALID_VALUE");
+
+    snprintf(line, sizeof line, "TIMER LIGHT-01 app-x %s FOO 5", token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "400 BAD_REQUEST");
+
+    snprintf(line, sizeof line, "TIMER LIGHT-01 app-x bad ON 5");
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "403 FORBIDDEN");
+
+    /* 5 lần CONNECT sai mk: 4 x 401 rồi 429; đúng mk vẫn 429 */
+    for (i = 0; i < 5; i++) {
+        snprintf(line, sizeof line,
+                 "CONNECT LIGHT-01 app-y sai%d", i);
+        CHECK(tcp_handle_command(&c, line) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        if (i < 4)
+            CHECK(strncmp(reply, "401", 3) == 0);
+        else
+            CHECK_STR(reply, "429 LOCKED");
+    }
+    {
+        char l2[] = "CONNECT LIGHT-01 app-x 1234";
+        CHECK(tcp_handle_command(&c, l2) == 1);
+    }
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "429 LOCKED");
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
 static void test_two_clients(void)
 {
     static Device devs[1];
@@ -386,6 +464,7 @@ int main(void)
 {
     RUN(test_handle_command_unit);
     RUN(test_stats_command);
+    RUN(test_timer_and_lock);
     RUN(test_concurrent_set);
     RUN(test_two_clients);
     RUN(test_set_over_loopback);

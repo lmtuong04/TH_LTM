@@ -88,7 +88,7 @@ loadtest:
 	    $(MAKE) --no-print-directory $(BUILD)/loadtest; \
 	else echo "Chua co tools/loadtest.c (task A18)"; fi
 
-$(BUILD)/loadtest: $(call obj,tools/loadtest.c $(COMMON_SRC))
+$(BUILD)/loadtest: $(call obj,tools/loadtest.c $(COMMON_SRC) $(APP_LIB))
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 

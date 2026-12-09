@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "config.h"
@@ -254,10 +255,30 @@ static void test_passwd_persist(void)
     remove(conf);
 }
 
+/* A17: token quá hạn (issued quá AUTH_TOKEN_TTL) bị auth_check từ chối. */
+static void test_token_expiry(void)
+{
+    AuthTable t;
+    char tok[AUTH_TOKEN_LEN + 1];
+
+    auth_table_init(&t);
+    CHECK(auth_issue(&t, "app1", tok, sizeof tok) == 0);
+    CHECK(auth_check(&t, "app1", tok) == 1);
+
+    /* giả lập token đã cấp từ lâu */
+    t.tokens[0].issued = time(NULL) - AUTH_TOKEN_TTL - 1;
+    CHECK(auth_check(&t, "app1", tok) == 0);
+
+    /* token issued = 0 (dữ liệu cũ) vẫn được chấp nhận */
+    t.tokens[0].issued = 0;
+    CHECK(auth_check(&t, "app1", tok) == 1);
+}
+
 int main(void)
 {
     RUN(test_auth_table);
     RUN(test_connect_info_flow);
     RUN(test_passwd_persist);
+    RUN(test_token_expiry);
     return TEST_DONE();
 }

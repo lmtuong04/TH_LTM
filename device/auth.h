@@ -7,14 +7,17 @@
 
 #include <pthread.h>
 #include <stddef.h>
+#include <time.h>
 
 #define AUTH_TOKEN_LEN   32   /* 16 byte ngẫu nhiên -> 32 ký tự hex */
 #define AUTH_APP_ID_LEN  33
 #define AUTH_MAX_TOKENS  128
+#define AUTH_TOKEN_TTL   3600 /* token hết hạn sau 1 giờ (A17) */
 
 typedef struct {
-    char token[AUTH_TOKEN_LEN + 1];
-    char app_id[AUTH_APP_ID_LEN + 1];
+    char   token[AUTH_TOKEN_LEN + 1];
+    char   app_id[AUTH_APP_ID_LEN + 1];
+    time_t issued;                 /* thời điểm cấp (A17: hết hạn) */
 } AuthToken;
 
 typedef struct {
@@ -35,5 +38,9 @@ int auth_check(AuthTable *t, const char *app_id, const char *token);
 /* Xoá mọi token của app_id (gọi khi PASSWD đổi mật khẩu, A9).
  * Trả số token đã huỷ. */
 int auth_revoke_app(AuthTable *t, const char *app_id);
+
+/* Xoá đúng 1 token (gọi khi client ngắt kết nối để không rò rỉ slot,
+ * A18/A19). Trả 1 nếu đã xoá, 0 nếu không thấy. */
+int auth_revoke_token(AuthTable *t, const char *token);
 
 #endif
