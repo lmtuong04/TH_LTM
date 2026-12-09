@@ -16,3 +16,6 @@ app_id.txt
 doccument/
 .doccument/
 
+# backup tự sinh của ESP-IDF
+sdkconfig.old
+
