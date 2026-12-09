@@ -385,6 +385,67 @@ static void test_menu_passwd(void)
     model_free(&model);
 }
 
+/* B14: menu 13 thong ke -> STATS -> in gio + kWh + tien uoc tinh. */
+static void test_menu_stats(void)
+{
+    static Device devs[1];
+    DeviceList list = { devs, 1 };
+    AuthTable auth;
+    TcpServer srv;
+    Model model;
+    House *house;
+    Room *room;
+    char output[8192] = {0};
+    char token[MODEL_TOKEN_LEN];
+    int port;
+
+    devs[0] = make_dev();
+    auth_table_init(&auth);
+    CHECK(tcp_server_start(&srv, &list, &auth, NULL, 0) == 0);
+    port = bound_port(srv.fd);
+
+    CHECK(client_connect_device("127.0.0.1", port, "LIGHT-01",
+                                "apptest", "1234", token, sizeof token,
+                                1000) == ST_OK);
+
+    model_init(&model);
+    strcpy(model.app_id, "apptest");
+    house = model_add_house(&model, "Nha");
+    room = house_add_room(house, "Phong");
+    {
+        DeviceRef ref;
+        memset(&ref, 0, sizeof ref);
+        strcpy(ref.id, "LIGHT-01");
+        strcpy(ref.type, "light");
+        strcpy(ref.ip, "127.0.0.1");
+        ref.port = port;
+        snprintf(ref.token, sizeof ref.token, "%s", token);
+        CHECK(room_add_device(room, &ref) != NULL);
+    }
+
+    /* 13=thong ke, chon 1, ky 1=DAY, key 2026-01-01, 0=thoat */
+    CHECK(run_menu(&model, "13\n1\n1\n2026-01-01\n0\n",
+                   output, sizeof output) == 0);
+    CHECK(strstr(output, "Thoi gian hoat dong:") != NULL);
+    CHECK(strstr(output, "Dien nang uoc tinh:") != NULL);
+    CHECK(strstr(output, "Tien dien") != NULL);
+
+    /* key sai định dạng -> server 422 */
+    memset(output, 0, sizeof output);
+    CHECK(run_menu(&model, "13\n1\n1\n01/01/2026\n0\n",
+                   output, sizeof output) == 0);
+    CHECK(strstr(output, "INVALID_VALUE") != NULL);
+
+    /* chưa kết nối -> báo lỗi */
+    room->devices[0].token[0] = '\0';
+    memset(output, 0, sizeof output);
+    CHECK(run_menu(&model, "13\n1\n0\n", output, sizeof output) == 0);
+    CHECK(strstr(output, "hay ket noi thiet bi truoc") != NULL);
+
+    tcp_server_stop(&srv);
+    model_free(&model);
+}
+
 int main(void)
 {
     RUN(test_menu_scan_add);
@@ -393,5 +454,6 @@ int main(void)
     RUN(test_menu_network_errors);
     RUN(test_menu_controls_light_and_fan);
     RUN(test_menu_passwd);
+    RUN(test_menu_stats);
     return TEST_DONE();
 }
