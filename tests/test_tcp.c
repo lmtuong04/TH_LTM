@@ -79,6 +79,7 @@ static void test_handle_command_unit(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = NULL;
+    c.token[0] = '\0';
 
     /* lệnh lạ -> 400 BAD_REQUEST, client vẫn tiếp tục */
     {
@@ -125,6 +126,7 @@ static void test_stats_command(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = NULL;
+    c.token[0] = '\0';
 
     /* STATS đúng -> 200 hours=.. kwh=.. (máy mới bật nên ~0) */
     snprintf(line, sizeof line, "STATS LIGHT-01 app-x %s DAY 2026-01-10",
@@ -246,6 +248,7 @@ static void test_timer_and_lock(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = NULL;
+    c.token[0] = '\0';
 
     /* TIMER ON 60 -> 200 OK + timer_at được đặt */
     before = time(NULL);
@@ -324,6 +327,7 @@ static void test_command_errors(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = NULL;
+    c.token[0] = '\0';
 
     /* mọi lệnh thiếu/thừa tham số -> 400 */
     {
@@ -451,6 +455,7 @@ static void test_server_edges(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = NULL;
+    c.token[0] = '\0';
 
     /* SET trên type lạ: device_set OK nhưng hw switch default -> 422 */
     snprintf(line, sizeof line,

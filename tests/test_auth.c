@@ -86,6 +86,7 @@ static void test_connect_info_flow(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = NULL;
+    c.token[0] = '\0';
 
     /* CONNECT sai số tham số -> 400 */
     {
@@ -190,6 +191,7 @@ static void test_passwd_persist(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = conf;
+    c.token[0] = '\0';
 
     /* CONNECT lấy token */
     {
