@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 void auth_table_init(AuthTable *t)
 {
@@ -44,6 +45,32 @@ static int token_taken(AuthTable *t, const char *token)
     return 0;
 }
 
+/* Gọi với t->lock đang giữ: xoá token hết hạn; nếu vẫn đầy thì đá
+ * token cũ nhất ra để cấp slot mới (token sống qua nhiều kết nối
+ * TCP nên không revoke khi disconnect — tránh đầy bảng 128 slot). */
+static void make_room(AuthTable *t)
+{
+    time_t now = time(NULL);
+    size_t i = 0;
+
+    while (i < t->n) {
+        if (t->tokens[i].issued > 0 && now - t->tokens[i].issued > AUTH_TOKEN_TTL) {
+            t->tokens[i] = t->tokens[t->n - 1];
+            t->n--;
+        } else {
+            i++;
+        }
+    }
+    if (t->n >= AUTH_MAX_TOKENS) {
+        size_t oldest = 0;
+        for (i = 1; i < t->n; i++)
+            if (t->tokens[i].issued < t->tokens[oldest].issued)
+                oldest = i;
+        t->tokens[oldest] = t->tokens[t->n - 1];
+        t->n--;
+    }
+}
+
 int auth_issue(AuthTable *t, const char *app_id, char *out, size_t cap)
 {
     char tok[AUTH_TOKEN_LEN + 1];
@@ -54,17 +81,17 @@ int auth_issue(AuthTable *t, const char *app_id, char *out, size_t cap)
         return -1;
 
     pthread_mutex_lock(&t->lock);
+    make_room(t);
     for (tries = 0; tries < 16; tries++) {
         if (rand_token(tok) != 0)
             break;
         if (token_taken(t, tok))
             continue;
-        if (t->n >= AUTH_MAX_TOKENS)
-            break;
         snprintf(t->tokens[t->n].token, sizeof t->tokens[t->n].token,
                  "%s", tok);
         snprintf(t->tokens[t->n].app_id, sizeof t->tokens[t->n].app_id,
                  "%s", app_id);
+        t->tokens[t->n].issued = time(NULL);
         t->n++;
         memcpy(out, tok, sizeof tok);
         pthread_mutex_unlock(&t->lock);
@@ -84,6 +111,10 @@ int auth_check(AuthTable *t, const char *app_id, const char *token)
 
     pthread_mutex_lock(&t->lock);
     for (i = 0; i < t->n; i++) {
+        /* A17: token quá hạn coi như không tồn tại */
+        if (t->tokens[i].issued > 0 &&
+            time(NULL) - t->tokens[i].issued > AUTH_TOKEN_TTL)
+            continue;
         if (strcmp(t->tokens[i].token, token) == 0 &&
             strcmp(t->tokens[i].app_id, app_id) == 0) {
             ok = 1;
@@ -110,6 +141,27 @@ int auth_revoke_app(AuthTable *t, const char *app_id)
             removed++;
         } else {
             i++;
+        }
+    }
+    pthread_mutex_unlock(&t->lock);
+    return removed;
+}
+
+int auth_revoke_token(AuthTable *t, const char *token)
+{
+    size_t i;
+    int removed = 0;
+
+    if (!t || !token)
+        return 0;
+
+    pthread_mutex_lock(&t->lock);
+    for (i = 0; i < t->n; i++) {
+        if (strcmp(t->tokens[i].token, token) == 0) {
+            t->tokens[i] = t->tokens[t->n - 1];
+            t->n--;
+            removed = 1;
+            break;
         }
     }
     pthread_mutex_unlock(&t->lock);

@@ -42,6 +42,14 @@ typedef struct {
     char        password[DEV_PASSWD_LEN];
     EnergyMeter meter;              /* đồng hồ điện + giờ hoạt động (A12-A13) */
     pthread_mutex_t lock;           /* bảo vệ meter + trạng thái (A14) */
+    /* Hẹn giờ (A16): timer_at = 0 là không có lịch; timer_action:
+     * 0 không, 1 = bật, 2 = tắt. Áp dụng bởi luồng scheduler. */
+    time_t      timer_at;
+    int         timer_action;
+    /* Khoá tạm sau nhiều lần sai mật khẩu (A17): auth_lock_until
+     * > now thì CONNECT trả 429. */
+    int         auth_fails;
+    time_t      auth_lock_until;
 } Device;
 
 /* Tính lại power_w theo trạng thái hiện tại của d rồi gán vào d->power_w.

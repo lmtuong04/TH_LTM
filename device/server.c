@@ -151,7 +151,7 @@ int tcp_open(int port)
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
-        listen(fd, 16) != 0) {
+        listen(fd, 128) != 0) {
         close(fd);
         return -1;
     }
@@ -175,21 +175,46 @@ static Device *find_device(const DeviceList *list, const char *id)
     return NULL;
 }
 
-/* CONNECT <device_id> <app_id> <password> -> 200 <token> | 401 | 404 | 422 */
+/* CONNECT <device_id> <app_id> <password> -> 200 <token> | 401 | 404 | 422 | 429
+ * A17: sai mật khẩu 5 lần -> khoá thiết bị 5 phút (429 LOCKED). */
 static int cmd_connect(TcpClient *c, char **argv)
 {
     Device *d;
     char token[AUTH_TOKEN_LEN + 1];
+    time_t now = time(NULL);
+    int locked = 0;
 
     d = find_device(c->list, argv[1]);
     if (!d)
         return reply(c->fd, ST_NOT_FOUND) ? 1 : 0;
-    if (strcmp(d->password, argv[3]) != 0)
-        return reply(c->fd, ST_AUTH_FAILED) ? 1 : 0;
+
+    pthread_mutex_lock(&d->lock);
+    if (d->auth_lock_until > now) {
+        pthread_mutex_unlock(&d->lock);
+        return reply(c->fd, ST_LOCKED) ? 1 : 0;
+    }
+    if (strcmp(d->password, argv[3]) != 0) {
+        d->auth_fails++;
+        if (d->auth_fails >= 5) {
+            d->auth_fails = 0;
+            d->auth_lock_until = now + 300;   /* khoá 5 phút */
+            locked = 1;
+        }
+        pthread_mutex_unlock(&d->lock);
+        return reply(c->fd, locked ? ST_LOCKED : ST_AUTH_FAILED) ? 1 : 0;
+    }
+    d->auth_fails = 0;
+    d->auth_lock_until = 0;
+    pthread_mutex_unlock(&d->lock);
+
     if (strlen(argv[2]) >= AUTH_APP_ID_LEN)
         return reply(c->fd, ST_INVALID_VALUE) ? 1 : 0;
+    /* CONNECT lại trên cùng kết nối: thu hồi token cũ trước */
+    if (c->token[0] != '\0')
+        auth_revoke_token(c->auth, c->token);
     if (auth_issue(c->auth, argv[2], token, sizeof token) != 0)
         return reply(c->fd, 500) ? 1 : 0;
+    snprintf(c->token, sizeof c->token, "%s", token);
     return send_line(c->fd, "200 %s", token) == 0 ? 1 : 0;
 }
 
@@ -302,6 +327,48 @@ static int cmd_passwd(TcpClient *c, char **argv)
     return reply(c->fd, ST_OK) ? 1 : 0;
 }
 
+/* TIMER <id> <app> <token> ON|OFF <seconds>  -> 200 | 400/403/404/422
+ * TIMER <id> <app> <token> CANCEL            -> 200 (huỷ lịch) */
+static int cmd_timer(TcpClient *c, char **argv, int argc)
+{
+    Device *d;
+    long sec;
+    char *end;
+    int action;
+
+    d = find_device(c->list, argv[1]);
+    if (!d)
+        return reply(c->fd, ST_NOT_FOUND) ? 1 : 0;
+    if (!auth_check(c->auth, argv[2], argv[3]))
+        return reply(c->fd, ST_FORBIDDEN) ? 1 : 0;
+
+    pthread_mutex_lock(&d->lock);
+    if (argc == 5) {                    /* CANCEL */
+        d->timer_at = 0;
+        d->timer_action = 0;
+        pthread_mutex_unlock(&d->lock);
+        return reply(c->fd, ST_OK) ? 1 : 0;
+    }
+
+    if (strcmp(argv[4], "ON") == 0)
+        action = 1;
+    else if (strcmp(argv[4], "OFF") == 0)
+        action = 2;
+    else {
+        pthread_mutex_unlock(&d->lock);
+        return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
+    }
+    sec = strtol(argv[5], &end, 10);
+    if (*argv[5] == '\0' || *end != '\0' || sec < 1 || sec > 86400) {
+        pthread_mutex_unlock(&d->lock);
+        return reply(c->fd, ST_INVALID_VALUE) ? 1 : 0;
+    }
+    d->timer_at = time(NULL) + (time_t)sec;
+    d->timer_action = action;
+    pthread_mutex_unlock(&d->lock);
+    return reply(c->fd, ST_OK) ? 1 : 0;
+}
+
 int tcp_handle_command(TcpClient *c, char *line)
 {
     char *argv[PROTO_MAX_ARGS];
@@ -336,13 +403,20 @@ int tcp_handle_command(TcpClient *c, char *line)
             return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
         return cmd_stats(c, argv);
     }
-    /* TODO: TIMER */
+    if (strcmp(argv[0], "TIMER") == 0) {
+        if (argc == 5 && strcmp(argv[4], "CANCEL") == 0)
+            return cmd_timer(c, argv, argc);
+        if (argc == 6)
+            return cmd_timer(c, argv, argc);
+        return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
+    }
     return reply(c->fd, ST_BAD_REQUEST) ? 1 : 0;
 }
 
-static void *client_main(void *arg)
+/* Vòng lặp phục vụ 1 client: đọc lệnh -> tcp_handle_command tới khi
+ * client ngắt. Dùng chung cho mọi worker (A19). */
+static void serve_client(TcpClient *c)
 {
-    TcpClient *c = arg;
     LineReader r;
     char line[PROTO_MAX_LINE];
 
@@ -356,6 +430,51 @@ static void *client_main(void *arg)
     }
     close(c->fd);
     free(c);
+}
+
+static void queue_push(TcpServer *srv, TcpClient *c)
+{
+    TcpJob *job = malloc(sizeof *job);
+    if (!job) {
+        close(c->fd);
+        free(c);
+        return;
+    }
+    job->client = c;
+    job->next = NULL;
+    pthread_mutex_lock(&srv->qlock);
+    if (srv->tail)
+        srv->tail->next = job;
+    else
+        srv->head = job;
+    srv->tail = job;
+    pthread_cond_signal(&srv->qcv);
+    pthread_mutex_unlock(&srv->qlock);
+}
+
+static void *worker_main(void *arg)
+{
+    TcpServer *srv = arg;
+
+    for (;;) {
+        TcpJob *job;
+
+        pthread_mutex_lock(&srv->qlock);
+        while (!srv->head && srv->running)
+            pthread_cond_wait(&srv->qcv, &srv->qlock);
+        if (!srv->head) {           /* stop và hàng đợi đã cạn */
+            pthread_mutex_unlock(&srv->qlock);
+            break;
+        }
+        job = srv->head;
+        srv->head = job->next;
+        if (!srv->head)
+            srv->tail = NULL;
+        pthread_mutex_unlock(&srv->qlock);
+
+        serve_client(job->client);
+        free(job);
+    }
     return NULL;
 }
 
@@ -366,7 +485,6 @@ static void *tcp_thread_main(void *arg)
     while (srv->running) {
         int cfd = accept(srv->fd, NULL, NULL);
         TcpClient *c;
-        pthread_t t;
 
         if (cfd < 0) {
             if (errno == EINTR)
@@ -382,12 +500,8 @@ static void *tcp_thread_main(void *arg)
         c->list = srv->list;
         c->auth = srv->auth;
         c->conf_path = srv->conf_path;
-        if (pthread_create(&t, NULL, client_main, c) != 0) {
-            free(c);
-            close(cfd);
-            continue;
-        }
-        pthread_detach(t);
+        c->token[0] = '\0';
+        queue_push(srv, c);
     }
     return NULL;
 }
@@ -395,6 +509,8 @@ static void *tcp_thread_main(void *arg)
 int tcp_server_start(TcpServer *srv, const DeviceList *list,
                      AuthTable *auth, const char *conf_path, int port)
 {
+    int i;
+
     memset(srv, 0, sizeof *srv);
     srv->fd = tcp_open(port);
     if (srv->fd < 0)
@@ -403,10 +519,24 @@ int tcp_server_start(TcpServer *srv, const DeviceList *list,
     srv->auth = auth;
     srv->conf_path = conf_path;
     srv->running = 1;
-    if (pthread_create(&srv->thread, NULL, tcp_thread_main, srv) != 0) {
+    pthread_mutex_init(&srv->qlock, NULL);
+    pthread_cond_init(&srv->qcv, NULL);
+
+    for (i = 0; i < TCP_WORKERS; i++) {
+        if (pthread_create(&srv->workers[i], NULL, worker_main, srv) != 0)
+            break;
+        srv->nworkers++;
+    }
+    if (srv->nworkers == 0 ||
+        pthread_create(&srv->thread, NULL, tcp_thread_main, srv) != 0) {
+        srv->running = 0;
+        pthread_cond_broadcast(&srv->qcv);
+        for (i = 0; i < srv->nworkers; i++)
+            pthread_join(srv->workers[i], NULL);
+        pthread_mutex_destroy(&srv->qlock);
+        pthread_cond_destroy(&srv->qcv);
         close(srv->fd);
         srv->fd = -1;
-        srv->running = 0;
         return -1;
     }
     return 0;
@@ -414,6 +544,8 @@ int tcp_server_start(TcpServer *srv, const DeviceList *list,
 
 void tcp_server_stop(TcpServer *srv)
 {
+    int i;
+
     if (!srv || srv->fd < 0)
         return;
     srv->running = 0;
@@ -421,4 +553,13 @@ void tcp_server_stop(TcpServer *srv)
     pthread_join(srv->thread, NULL);
     close(srv->fd);
     srv->fd = -1;
+
+    /* đánh thức worker: xử lý nốt client trong hàng đợi rồi thoát */
+    pthread_mutex_lock(&srv->qlock);
+    pthread_cond_broadcast(&srv->qcv);
+    pthread_mutex_unlock(&srv->qlock);
+    for (i = 0; i < srv->nworkers; i++)
+        pthread_join(srv->workers[i], NULL);
+    pthread_mutex_destroy(&srv->qlock);
+    pthread_cond_destroy(&srv->qcv);
 }
