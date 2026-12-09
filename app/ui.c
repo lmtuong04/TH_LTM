@@ -176,8 +176,50 @@ static void scan_and_add(Model *model, FILE *in, FILE *out)
         return;
     }
     if (n == 0) {
-        fputs("Khong tim thay thiet bi nao.\n", out);
-        return;
+        /* Broadcast co the khong toi thiet bi (VD: app chay trong WSL2 NAT).
+         * Cho phep nhap IP:port thu cong; ESP32/device_sim van tra loi unicast. */
+        char manual[96];
+        fputs("Khong tim thay thiet bi nao.\n"
+              "Nhap IP:port thu cong (vd 192.168.1.50:50001), Enter de bo qua: ", out);
+        if (read_line(in, out, "", manual, sizeof manual) < 0 || manual[0] == '\0')
+            return;
+        {
+            char id[MODEL_ID_LEN] = "", type[MODEL_TYPE_LEN] = "";
+            char ip[MODEL_IP_LEN] = "";
+            int port = PROTO_TCP_PORT;
+            if (sscanf(manual, "%63[^:]:%d", ip, &port) != 2) {
+                /* Chi co IP -> dung port TCP mac dinh 50001 */
+                if (strlen(manual) >= sizeof ip || strchr(manual, ':')) {
+                    fputs("Loi: dinh dang phai la IP:port.\n", out);
+                    return;
+                }
+                strcpy(ip, manual);
+                port = PROTO_TCP_PORT;
+            }
+            if (port <= 0 || port > 65535) {
+                fputs("Loi: port khong hop le.\n", out);
+                return;
+            }
+            fputs("Loai thiet bi:\n1. light\n2. fan\n3. ac\n", out);
+            int t = read_choice(in, out);
+            snprintf(type, sizeof type, "%s",
+                     t == 1 ? "light" : t == 2 ? "fan" : t == 3 ? "ac" : "");
+            if (!type[0])
+                return;
+            /* CONNECT/INFO/SET deu check device_id -> phai nhap dung ID
+             * that cua thiet bi (ESP32: ESP32-01, device_sim: LIGHT-01...). */
+            if (read_line(in, out, "ID thiet bi (vd ESP32-01): ", id, sizeof id) < 0 ||
+                id[0] == '\0')
+                return;
+            memset(&found[0], 0, sizeof found[0]);
+            snprintf(found[0].id, sizeof found[0].id, "%s", id);
+            snprintf(found[0].type, sizeof found[0].type, "%s", type);
+            snprintf(found[0].ip, sizeof found[0].ip, "%s", ip);
+            found[0].port = port;
+            n = 1;
+            fprintf(out, "1. %s (%s) %s:%d\n", found[0].id, found[0].type,
+                    found[0].ip, found[0].port);
+        }
     }
     for (i = 0; i < n; i++)
         fprintf(out, "%d. %s (%s) %s:%d\n", i + 1,
