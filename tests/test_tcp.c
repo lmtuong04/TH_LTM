@@ -301,6 +301,234 @@ static void test_timer_and_lock(void)
     close(sv[1]);
 }
 
+/* B19: các nhánh lỗi của tcp_handle_command — sai argc, TIMER biên,
+ * CONNECT app_id quá dài, PASSWD khi config_save lỗi. */
+static void test_command_errors(void)
+{
+    static Device devs[1];
+    DeviceList list = { devs, 1 };
+    AuthTable auth;
+    TcpClient c;
+    char token[AUTH_TOKEN_LEN + 1];
+    char line[PROTO_MAX_LINE];
+    char reply[256];
+    int sv[2];
+    int i;
+
+    devs[0] = make_dev(DEV_LIGHT, "LIGHT-01");
+    snprintf(devs[0].password, sizeof devs[0].password, "1234");
+    auth_table_init(&auth);
+    CHECK(auth_issue(&auth, "app-x", token, sizeof token) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    c.fd = sv[0];
+    c.list = &list;
+    c.auth = &auth;
+    c.conf_path = NULL;
+
+    /* mọi lệnh thiếu/thừa tham số -> 400 */
+    {
+        static const char *bad_argc[] = {
+            "INFO LIGHT-01 app-x",
+            "SET LIGHT-01 app-x tok power",
+            "PASSWD LIGHT-01 app-x tok 1",
+            "STATS LIGHT-01 app-x tok DAY",
+            "TIMER LIGHT-01 app-x tok ON",
+            NULL
+        };
+        for (i = 0; bad_argc[i]; i++) {
+            snprintf(line, sizeof line, "%s", bad_argc[i]);
+            CHECK(tcp_handle_command(&c, line) == 1);
+            CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+            CHECK_STR(reply, "400 BAD_REQUEST");
+        }
+    }
+
+    /* TIMER argc=6 nhưng action=CANCEL (không phải ON/OFF) -> 400;
+     * cần token thật vì auth_check chạy trước khi parse action */
+    snprintf(line, sizeof line,
+             "TIMER LIGHT-01 app-x %s CANCEL extra", token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "400 BAD_REQUEST");
+
+    /* device/token sai -> 403/404 trên INFO, SET, TIMER */
+    {
+        char l2[PROTO_MAX_LINE];
+        snprintf(l2, sizeof l2, "INFO NOPE app-x %s", token);
+        CHECK(tcp_handle_command(&c, l2) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "404 NOT_FOUND");
+
+        snprintf(l2, sizeof l2, "SET LIGHT-01 app-x bad power on");
+        CHECK(tcp_handle_command(&c, l2) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "403 FORBIDDEN");
+
+        snprintf(l2, sizeof l2, "SET LIGHT-01 app-x %s speed 2", token);
+        CHECK(tcp_handle_command(&c, l2) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "422 INVALID_VALUE");
+
+        snprintf(l2, sizeof l2,
+                 "SET LIGHT-01 app-x %s bogus x", token);
+        CHECK(tcp_handle_command(&c, l2) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "400 BAD_REQUEST");
+
+        snprintf(l2, sizeof l2, "TIMER NOPE app-x %s ON 5", token);
+        CHECK(tcp_handle_command(&c, l2) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "404 NOT_FOUND");
+
+        snprintf(l2, sizeof l2, "TIMER LIGHT-01 app-x bad ON 5");
+        CHECK(tcp_handle_command(&c, l2) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "403 FORBIDDEN");
+    }
+
+    /* TIMER: số giây không hợp lệ -> 422 (abc, âm, 0, quá lớn, đuôi rác) */
+    {
+        static const char *bad_sec[] = {
+            "ON abc", "OFF -5", "ON 0", "ON 86401", "ON 10x", NULL
+        };
+        for (i = 0; bad_sec[i]; i++) {
+            snprintf(line, sizeof line, "TIMER LIGHT-01 app-x %s %s",
+                     token, bad_sec[i]);
+            CHECK(tcp_handle_command(&c, line) == 1);
+            CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+            CHECK_STR(reply, "422 INVALID_VALUE");
+        }
+    }
+
+    /* CONNECT: app_id quá dài -> 422 (kiểm tra trước mật khẩu? sau — mk đúng) */
+    {
+        char long_app[AUTH_APP_ID_LEN + 8];
+        memset(long_app, 'a', sizeof long_app - 1);
+        long_app[sizeof long_app - 1] = '\0';
+        snprintf(line, sizeof line,
+                 "CONNECT LIGHT-01 %s 1234", long_app);
+        CHECK(tcp_handle_command(&c, line) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "422 INVALID_VALUE");
+    }
+
+    /* PASSWD đúng nhưng conf_path không ghi được -> 500; làm cuối vì
+     * đổi mật khẩu + thu hồi token app-x. */
+    c.conf_path = "/no_such_dir_xyz/conf";
+    snprintf(line, sizeof line,
+             "PASSWD LIGHT-01 app-x %s 1234 newpw", token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK(strncmp(reply, "500", 3) == 0);
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* B19: nhánh lỗi tầng socket — cổng đã bị chiếm, datagram méo,
+ * list NULL, SET type lạ, PASSWD mật khẩu mới quá dài. */
+static void test_server_edges(void)
+{
+    static Device devs[2];
+    DeviceList list = { devs, 2 };
+    AuthTable auth;
+    TcpClient c, c2;
+    TcpServer srv;
+    UdpServer usrv;
+    char token[AUTH_TOKEN_LEN + 1];
+    char line[PROTO_MAX_LINE];
+    char reply[256];
+    char buf[PROTO_MAX_LINE * 2];
+    int sv[2];
+
+    devs[0] = make_dev(DEV_LIGHT, "LIGHT-01");
+    snprintf(devs[0].password, sizeof devs[0].password, "1234");
+    devs[1] = make_dev((DeviceType)99, "UNKNOWN-01");
+    auth_table_init(&auth);
+    CHECK(auth_issue(&auth, "app-x", token, sizeof token) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    c.fd = sv[0];
+    c.list = &list;
+    c.auth = &auth;
+    c.conf_path = NULL;
+
+    /* SET trên type lạ: device_set OK nhưng hw switch default -> 422 */
+    snprintf(line, sizeof line,
+             "SET UNKNOWN-01 app-x %s power on", token);
+    CHECK(tcp_handle_command(&c, line) == 1);
+    CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+    CHECK_STR(reply, "422 INVALID_VALUE");
+
+    /* PASSWD: mật khẩu mới >= DEV_PASSWD_LEN -> 422 */
+    {
+        char longpw[DEV_PASSWD_LEN + 4];
+        memset(longpw, 'x', sizeof longpw - 1);
+        longpw[sizeof longpw - 1] = '\0';
+        snprintf(line, sizeof line,
+                 "PASSWD LIGHT-01 app-x %s 1234 %s", token, longpw);
+        CHECK(tcp_handle_command(&c, line) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "422 INVALID_VALUE");
+    }
+
+    /* list NULL -> find_device trả NULL -> 404 */
+    c2 = c;
+    c2.fd = sv[0];
+    c2.list = NULL;
+    {
+        char l2[] = "INFO LIGHT-01 app-x tok";
+        CHECK(tcp_handle_command(&c2, l2) == 1);
+        CHECK(recv_reply(sv[1], reply, sizeof reply) == 1);
+        CHECK_STR(reply, "404 NOT_FOUND");
+    }
+
+    /* udp_handle_datagram: len<=0, list NULL, không phải SCAN,
+     * dài quá buffer, đuôi \r\n — sendto lỗi bị bỏ qua */
+    udp_handle_datagram(-1, &list, buf, 0, NULL, 0);
+    udp_handle_datagram(-1, NULL, buf, 5, NULL, 0);
+    udp_handle_datagram(-1, &list, (char *)"PING x", 6, NULL, 0);
+    memset(buf, 'x', sizeof buf);
+    memcpy(buf, "SCAN app\n", 9);
+    udp_handle_datagram(-1, &list, buf, (ssize_t)sizeof buf, NULL, 0);
+    udp_handle_datagram(-1, &list, (char *)"SCAN app\r\n", 10, NULL, 0);
+
+    /* chiếm cổng trước -> udp_open/tcp_open/start bind thất bại */
+    {
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        int t = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a;
+        socklen_t alen = sizeof a;
+        int uport, tport;
+
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        CHECK(u >= 0 && t >= 0);
+        CHECK(bind(u, (struct sockaddr *)&a, sizeof a) == 0);
+        CHECK(bind(t, (struct sockaddr *)&a, sizeof a) == 0);
+        CHECK(listen(t, 1) == 0);
+        getsockname(u, (struct sockaddr *)&a, &alen);
+        uport = ntohs(a.sin_port);
+        alen = sizeof a;
+        getsockname(t, (struct sockaddr *)&a, &alen);
+        tport = ntohs(a.sin_port);
+
+        CHECK(udp_open(uport) == -1);
+        CHECK(tcp_open(tport) == -1);
+        CHECK(udp_server_start(&usrv, &list, uport) == -1);
+        CHECK(tcp_server_start(&srv, &list, &auth, NULL, tport) == -1);
+        close(u);
+        close(t);
+    }
+    /* start thất bại -> fd = -1 -> stop return sớm */
+    udp_server_stop(&usrv);
+    tcp_server_stop(&srv);
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
 static void test_two_clients(void)
 {
     static Device devs[1];
@@ -465,6 +693,8 @@ int main(void)
     RUN(test_handle_command_unit);
     RUN(test_stats_command);
     RUN(test_timer_and_lock);
+    RUN(test_command_errors);
+    RUN(test_server_edges);
     RUN(test_concurrent_set);
     RUN(test_two_clients);
     RUN(test_set_over_loopback);

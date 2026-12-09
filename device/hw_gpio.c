@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "hw_map.h"
+#include "lcd_i2c.h"
 
 #define GPIO_CHIP    "/dev/gpiochip0"
 #define PWM_CHIP     "/sys/class/pwm/pwmchip0"
@@ -171,6 +172,7 @@ int hw_init(const DeviceList *list)
     }
 
     g_n_hw = 0;
+    lcd_init();                  /* B18: mở bus I2C cho LCD (no-op nếu không có) */
     if (list) {
         for (i = 0; i < list->n && g_n_hw < MAX_HW_DEVS; i++) {
             const Device *d = &list->items[i];
@@ -241,6 +243,7 @@ void hw_ac(const Device *d)
     int rgb[3];
 
     hw_ac_color(d->on, d->ac_mode, rgb);
+    lcd_show_ac(d);              /* B18: LCD I2C hiện mode + nhiệt độ */
     if (!h)
         return;
     set_pin(h, 0, rgb[0]);
@@ -268,4 +271,5 @@ void hw_close(void)
         gpiod_chip_close(g_chip);
         g_chip = NULL;
     }
+    lcd_close();
 }

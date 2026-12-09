@@ -79,9 +79,54 @@ static void test_scheduler_thread(void)
     pthread_mutex_destroy(&devs[0].lock);
 }
 
+/* B19: biên — list NULL, stop khi chưa start, apply_power FAN/AC. */
+static void test_edge_cases(void)
+{
+    static Device devs[2];
+    DeviceList list;
+    time_t now = time(NULL);
+
+    CHECK(scheduler_tick(NULL, now) == 0);
+    scheduler_wake(NULL);
+    {
+        Scheduler s;
+        memset(&s, 0, sizeof s);
+        scheduler_stop(&s);          /* running=0 -> return sớm */
+    }
+
+    devs[0] = make_dev(DEV_FAN, "FAN-01");
+    devs[1] = make_dev(DEV_AC, "AC-01");
+    list.items = devs;
+    list.n = 2;
+
+    devs[0].on = 1;
+    devs[0].fan_speed = 2;
+    device_compute_power(&devs[0]);
+    devs[1].on = 1;
+    devs[1].ac_mode = AC_COOL;
+    devs[1].ac_temp = 26;
+    device_compute_power(&devs[1]);
+
+    /* quạt: hẹn TẮT; điều hoà: hẹn BẬT (đã bật sẵn -> vẫn đúng công suất) */
+    devs[0].timer_at = now - 1;
+    devs[0].timer_action = 2;
+    devs[1].timer_at = now - 1;
+    devs[1].timer_action = 1;
+
+    CHECK(scheduler_tick(&list, now) == 2);
+    CHECK(devs[0].on == 0 && devs[0].power_w == 0);
+    CHECK(devs[1].on == 1 && devs[1].power_w == DEV_AC_COOL_W);
+
+    energy_meter_free(&devs[0].meter);
+    energy_meter_free(&devs[1].meter);
+    pthread_mutex_destroy(&devs[0].lock);
+    pthread_mutex_destroy(&devs[1].lock);
+}
+
 int main(void)
 {
     RUN(test_tick_fires);
     RUN(test_scheduler_thread);
+    RUN(test_edge_cases);
     return TEST_DONE();
 }

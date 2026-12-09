@@ -82,8 +82,32 @@ static void test_load_save(void)
     write_conf("LIGHT-01 light Ten 1234 abc\n");          /* gpio không phải số */
     CHECK(config_load(CONF, &n) == NULL);
 
+    /* gpio "-" -> không chân nào, hợp lệ */
+    write_conf("LIGHT-01 light Ten 1234 -\n");
+    loaded = config_load(CONF, &n);
+    CHECK(loaded != NULL && n == 1);
+    if (loaded) {
+        CHECK(loaded[0].gpio[0] == -1);
+        free(loaded);
+    }
+
+    /* gpio âm / chuỗi quá dài -> parse_gpio -1 */
+    write_conf("LIGHT-01 light Ten 1234 -1\n");
+    CHECK(config_load(CONF, &n) == NULL);
+    write_conf("LIGHT-01 light Ten 1234 9999999999999999999999999999999999999999\n");
+    CHECK(config_load(CONF, &n) == NULL);
+
     /* file không tồn tại -> NULL */
     CHECK(config_load("build/khong_ton_tai.conf", &n) == NULL);
+
+    /* save: tham số sai / path không ghi được -> -1 */
+    CHECK(config_save(NULL, &list) == -1);
+    CHECK(config_save("/no_such_dir_xyz/x.conf", &list) == -1);
+    {
+        DeviceList empty2 = { NULL, 0 };
+        CHECK(config_save(CONF, NULL) == -1);
+        (void)empty2;
+    }
 
     /* save với list rỗng vẫn tạo file; load file rỗng -> NULL (0 thiết bị) */
     {

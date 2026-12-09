@@ -189,8 +189,30 @@ static void test_to_string(void)
     CHECK_STR(ac_mode_name(AC_DRY), "dry");
 }
 
+/* B19: enum ngoài khoảng -> nhánh default "unknown". */
+static void test_invalid_enum(void)
+{
+    Device d = dev((DeviceType)99);
+    char buf[64];
+
+    CHECK(strcmp(device_type_name((DeviceType)99), "unknown") == 0);
+    CHECK(strcmp(ac_mode_name((AcMode)99), "unknown") == 0);
+    CHECK(device_compute_power(&d) == 0);
+    CHECK(d.power_w == 0);
+    CHECK(device_to_string(&d, buf, sizeof buf) > 0);
+    CHECK(strstr(buf, "type=unknown") != NULL);
+
+    /* ac_mode lạ -> ac_power rơi vào nhánh DRY_W */
+    d.type = DEV_AC;
+    d.on = 1;
+    d.ac_mode = (AcMode)99;
+    d.ac_temp = 26;
+    CHECK(device_compute_power(&d) == DEV_AC_DRY_W);
+}
+
 int main(void)
 {
+    RUN(test_invalid_enum);
     RUN(test_light);
     RUN(test_fan);
     RUN(test_ac);

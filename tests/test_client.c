@@ -152,11 +152,32 @@ static void test_recv_timeout(void)
     close(listen_fd);
 }
 
+/* B19: connect timeout không treo; scan qua hostname và host xấu. */
+static void test_connect_timeout_and_scan(void)
+{
+    DiscoveredDevice found[SCAN_MAX];
+
+    /* IP không route -> select timeout ~200ms -> -1, không treo */
+    CHECK(client_connect("10.255.255.1", "50001", 200) == -1);
+
+    /* dest_host là hostname -> đi qua getaddrinfo (không có ai nghe
+     * port 9 -> trả 0 sau window ngắn) */
+    CHECK(client_scan_ex("app", "localhost", 9, found,
+                         SCAN_MAX, 200) == 0);
+
+    /* host không phân giải được -> -1 */
+    CHECK(client_scan_ex("app", "256.256.256.256", 9, found,
+                         SCAN_MAX, 100) == -1);
+    CHECK(client_scan_ex("app", "no_such_host.invalid", 9, found,
+                         SCAN_MAX, 100) == -1);
+}
+
 int main(void)
 {
     RUN(test_invalid_arguments);
     RUN(test_send_framing_edges);
     RUN(test_tcp_exchange);
     RUN(test_recv_timeout);
+    RUN(test_connect_timeout_and_scan);
     return TEST_DONE();
 }

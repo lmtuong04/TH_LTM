@@ -38,7 +38,7 @@ static int read_choice(FILE *in, FILE *out)
     if (read_line(in, out, "Chon: ", line, sizeof line) < 0)
         return feof(in) ? -1 : -2;
     choice = strtol(line, &end, 10);
-    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 13) {
+    if (*line == '\0' || *end != '\0' || choice < 0 || choice > 15) {
         fputs("Loi: lua chon khong hop le.\n", out);
         return -2;
     }
@@ -587,6 +587,123 @@ static void stats_menu(Model *model, FILE *in, FILE *out)
     }
 }
 
+/* B16: mã ANSI cho màn hình tổng quan. */
+#define ANSI_BOLD   "\x1b[1m"
+#define ANSI_GREEN  "\x1b[32m"
+#define ANSI_RED    "\x1b[31m"
+#define ANSI_YELLOW "\x1b[33m"
+#define ANSI_DIM    "\x1b[2m"
+#define ANSI_RESET  "\x1b[0m"
+
+/* B16: màn hình tổng quan — gọi INFO từng thiết bị đã kết nối, in
+ * bảng màu ANSI: xanh = BAT, đỏ = TAT, vàng = offline/lỗi. */
+static void dashboard_menu(Model *model, FILE *in, FILE *out)
+{
+    DeviceRef *refs[128];
+    char info[PROTO_MAX_LINE], type[MODEL_TYPE_LEN];
+    int n = collect_refs(model, refs, 128);
+    int on, power, rc;
+
+    (void)in;
+    if (n == 0) {
+        fputs("Chua co thiet bi nao.\n", out);
+        return;
+    }
+    fprintf(out, "%s%-10s %-6s %-10s %s%s\n", ANSI_BOLD, "ID", "LOAI",
+            "TRANG THAI", "CONG SUAT", ANSI_RESET);
+    for (int i = 0; i < n; i++) {
+        DeviceRef *ref = refs[i];
+        const char *status;
+        const char *color = ANSI_DIM;
+
+        if (ref->token[0] == '\0') {
+            status = "chua ket noi";
+        } else {
+            rc = client_get_info(ref->ip, ref->port, ref->id,
+                                 model->app_id, ref->token,
+                                 info, sizeof info, 1500);
+            if (rc == ST_OK &&
+                parse_device_info(info, type, sizeof type, &on, &power) == 0) {
+                if (on) {
+                    status = "BAT";
+                    color = ANSI_GREEN;
+                } else {
+                    status = "TAT";
+                    color = ANSI_RED;
+                }
+                fprintf(out, "%-10s %-6s %s%-10s%s %d W\n",
+                        ref->id, type, color, status, ANSI_RESET, power);
+                continue;
+            }
+            status = "offline";
+            color = ANSI_YELLOW;
+        }
+        fprintf(out, "%-10s %-6s %s%-10s%s -\n",
+                ref->id, ref->type, color, status, ANSI_RESET);
+    }
+}
+
+/* B16: menu hẹn giờ — chọn thiết bị -> ON/OFF <giây> hoặc CANCEL. */
+static void timer_menu(Model *model, FILE *in, FILE *out)
+{
+    DeviceRef *refs[128];
+    char line[32], action[8];
+    char *end;
+    long pick, seconds;
+    int n, choice, rc;
+
+    n = collect_refs(model, refs, 128);
+    if (n == 0) {
+        fputs("Chua co thiet bi nao.\n", out);
+        return;
+    }
+    print_refs(refs, n, out);
+    if (read_line(in, out, "Chon so: ", line, sizeof line) < 0)
+        return;
+    pick = strtol(line, &end, 10);
+    if (*line == '\0' || *end != '\0' || pick < 1 || pick > n) {
+        fputs("Loi: lua chon khong hop le.\n", out);
+        return;
+    }
+
+    DeviceRef *ref = refs[pick - 1];
+    if (ref->token[0] == '\0') {
+        fputs("Loi: hay ket noi thiet bi truoc (menu 9).\n", out);
+        return;
+    }
+
+    fputs("Hen gio:\n1. Bat sau N giay\n2. Tat sau N giay\n"
+          "3. Huy hen gio\n0. Quay lai\n", out);
+    choice = read_choice(in, out);
+    seconds = 0;
+    if (choice == 1 || choice == 2) {
+        snprintf(action, sizeof action, "%s", choice == 1 ? "ON" : "OFF");
+        if (read_line(in, out, "So giay (1-86400): ", line, sizeof line) < 0)
+            return;
+        seconds = strtol(line, &end, 10);
+        if (*line == '\0' || *end != '\0' || seconds < 1 || seconds > 86400) {
+            fputs("Loi: so giay khong hop le.\n", out);
+            return;
+        }
+    } else if (choice == 3) {
+        snprintf(action, sizeof action, "CANCEL");
+    } else {
+        if (choice != 0)
+            fputs("Loi: lua chon khong hop le.\n", out);
+        return;
+    }
+
+    rc = client_send_timer(ref->ip, ref->port, ref->id,
+                           model->app_id, ref->token,
+                           action, seconds, 3000);
+    if (rc == ST_OK)
+        fputs("Da dat hen gio.\n", out);
+    else if (rc > 0)
+        fprintf(out, "Loi: %s\n", proto_status_text(rc));
+    else
+        print_net_error(out);
+}
+
 int ui_menu(Model *model, FILE *in, FILE *out)
 {
     if (!model || !in || !out)
@@ -605,6 +722,8 @@ int ui_menu(Model *model, FILE *in, FILE *out)
               "11. Dieu khien den/quat\n"
               "12. Xem chi tiet thiet bi\n"
               "13. Thong ke dien nang\n"
+              "14. Tong quan thiet bi\n"
+              "15. Hen gio thiet bi\n"
               "0. Thoat\n", out);
         int choice = read_choice(in, out);
         switch (choice) {
@@ -648,6 +767,12 @@ int ui_menu(Model *model, FILE *in, FILE *out)
             break;
         case 13:
             stats_menu(model, in, out);
+            break;
+        case 14:
+            dashboard_menu(model, in, out);
+            break;
+        case 15:
+            timer_menu(model, in, out);
             break;
         default:
             if (choice == -1)

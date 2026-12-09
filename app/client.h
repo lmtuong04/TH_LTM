@@ -62,4 +62,11 @@ int client_get_stats(const char *host, int port, const char *id,
                      const char *period, const char *date,
                      char *stats, size_t stats_cap, int timeout_ms);
 
+/* B16: TIMER <id> <app_id> <token> ON|OFF <seconds> hoặc CANCEL.
+ * action: "ON" / "OFF" (can seconds >= 1) hoặc "CANCEL" (seconds bo qua).
+ * Tra ma trang thai server; -1 neu loi mang/giao thuc/dau vao. */
+int client_send_timer(const char *host, int port, const char *id,
+                      const char *app_id, const char *token,
+                      const char *action, long seconds, int timeout_ms);
+
 #endif

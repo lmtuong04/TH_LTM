@@ -28,6 +28,10 @@ static void test_ac_color(void)
 
     hw_ac_color(1, AC_DRY, rgb);
     CHECK(rgb[0] == 0 && rgb[1] == 1 && rgb[2] == 0);   /* xanh lục */
+
+    /* mode lạ -> default: tắt hết màu */
+    hw_ac_color(1, (AcMode)99, rgb);
+    CHECK(rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0);
 }
 
 int main(void)

@@ -95,6 +95,18 @@ static void test_table_off_and_ac_modes(void)
     CHECK(strstr(out, "1560 W") != NULL);
     free(out);
 
+    /* AC mode lạ -> ac_mode_vn in "?" */
+    {
+        Device ac = make_dev(DEV_AC, "AC-09");
+        DeviceList l2 = { &ac, 1 };
+        ac.on = 1;
+        ac.ac_mode = (AcMode)99;
+        ac.ac_temp = 26;
+        out = capture(&l2, hw_ac, &ac, &len);
+        CHECK(strstr(out, "?") != NULL);
+        free(out);
+    }
+
     /* quạt tắt */
     {
         Device fan = make_dev(DEV_FAN, "FAN-02");

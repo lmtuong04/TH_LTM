@@ -123,6 +123,102 @@ static void test_storage_rejects_invalid_arguments(void)
     model_free(&model);
 }
 
+/* B19: các nhánh từ chối trong storage_load/save. */
+static void write_text(const char *path, const char *text)
+{
+    FILE *file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file) {
+        fputs(text, file);
+        fclose(file);
+    }
+}
+
+static void expect_load_fail(const char *path)
+{
+    Model model;
+    model_init(&model);
+    CHECK(storage_load(path, &model) == -1);
+    model_free(&model);
+}
+
+static void test_storage_rejects_more(void)
+{
+    const char *path = "/tmp/th_ltm_storage_more.txt";
+    const char *id = "0123456789abcdef0123456789abcdef";
+    char content[1024];
+    Model model;
+
+    model_init(&model);
+
+    /* save: path không ghi được / thiết bị ghi lỗi (đầy) -> -1 */
+    CHECK(storage_save("/no_such_dir_xyz/x.txt", &model) == -1);
+    CHECK(storage_save("/dev/full", &model) == -1);
+
+    /* APP_ID trùng / ký tự không phải hex / thiếu APP_ID */
+    snprintf(content, sizeof content,
+             "APP_ID\t%s\nAPP_ID\t%s\n", id, id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    snprintf(content, sizeof content,
+             "APP_ID\t0123456789abcdef0123456789abcdeg\n");
+    write_text(path, content);
+    expect_load_fail(path);
+
+    write_text(path, "HOUSE\tNha\n");
+    expect_load_fail(path);
+
+    /* dòng không nhận diện / ROOM trước HOUSE / HOUSE tên rỗng /
+     * ROOM tên rỗng / DEVICE sai số trường / trường rỗng / id quá dài */
+    snprintf(content, sizeof content, "APP_ID\t%s\nFOO\tbar\n", id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    snprintf(content, sizeof content, "APP_ID\t%s\nROOM\tPhong\n", id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    snprintf(content, sizeof content, "APP_ID\t%s\nHOUSE\t\n", id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    snprintf(content, sizeof content,
+             "APP_ID\t%s\nHOUSE\tNha\nROOM\t\n", id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    snprintf(content, sizeof content,
+             "APP_ID\t%s\nHOUSE\tNha\nROOM\tPhong\n"
+             "DEVICE\tLIGHT-01\n", id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    snprintf(content, sizeof content,
+             "APP_ID\t%s\nHOUSE\tNha\nROOM\tPhong\n"
+             "DEVICE\t\tlight\t127.0.0.1\t1\ttok\n", id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    snprintf(content, sizeof content,
+             "APP_ID\t%s\nHOUSE\tNha\nROOM\tPhong\n"
+             "DEVICE\t01234567890123456789012345678901\tlight\t"
+             "127.0.0.1\t1\ttok\n", id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    /* dòng cuối không có \n -> từ chối */
+    snprintf(content, sizeof content, "APP_ID\t%s\nHOUSE\tNha", id);
+    write_text(path, content);
+    expect_load_fail(path);
+
+    /* path là thư mục -> fopen lỗi không phải ENOENT -> -1 */
+    expect_load_fail("/tmp");
+
+    CHECK(unlink(path) == 0);
+    model_free(&model);
+}
+
 int main(void)
 {
     puts("test_storage");
@@ -130,5 +226,6 @@ int main(void)
     RUN(test_storage_missing_file_generates_id);
     RUN(test_storage_rejects_invalid_file);
     RUN(test_storage_rejects_invalid_arguments);
+    RUN(test_storage_rejects_more);
     return TEST_DONE();
 }
