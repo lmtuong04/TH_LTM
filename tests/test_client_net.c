@@ -329,6 +329,22 @@ static void test_control_client_api(void)
                            token, "DAY", long_field, stats, sizeof stats,
                            1000) == -1);
 
+    /* B16: client_send_timer — ON/OFF/CANCEL + đầu vào sai */
+    CHECK(client_send_timer("127.0.0.1", port, "FAN-01", "app-test",
+                            token, "ON", 60, 1000) == ST_OK);
+    CHECK(devs[1].timer_action == 1);
+    CHECK(client_send_timer("127.0.0.1", port, "FAN-01", "app-test",
+                            token, "CANCEL", 0, 1000) == ST_OK);
+    CHECK(devs[1].timer_at == 0);
+    CHECK(client_send_timer("127.0.0.1", port, "FAN-01", "app-test",
+                            token, "BAD", 5, 1000) == -1);
+    CHECK(client_send_timer("127.0.0.1", port, "FAN-01", "app-test",
+                            token, "ON", 0, 1000) == -1);
+    CHECK(client_send_timer(NULL, port, "FAN-01", "app-test",
+                            token, "ON", 5, 1000) == -1);
+    CHECK(client_send_timer("127.0.0.1", port, "FAN-01", "app-test",
+                            "bad", "ON", 5, 1000) == ST_FORBIDDEN);
+
     tcp_server_stop(&srv);
     hw_close();
     fclose(hw_output);
@@ -467,6 +483,91 @@ static void test_recv_timeout(void)
     close(ls);
 }
 
+static void *close_conn(void *arg)
+{
+    int ls = *(int *)arg;
+    int c = accept(ls, NULL, NULL);
+    if (c >= 0)
+        close(c);
+    return NULL;
+}
+
+/* B19: tham số sai -> -1 (không cần server); peer đóng ngay sau accept
+ * -> exchange lỗi -> -1. */
+static void test_client_bad_args(void)
+{
+    char buf[64];
+    char big[4096];
+    int ls, rc;
+    struct sockaddr_in addr;
+    socklen_t alen = sizeof addr;
+    pthread_t th;
+
+    memset(big, 'a', sizeof big - 1);
+    big[sizeof big - 1] = '\0';
+
+    CHECK(client_passwd_device("127.0.0.1", 1, "id", "app", "t",
+                               NULL, "n", 100) == -1);
+    CHECK(client_passwd_device("127.0.0.1", 1, "id", "app", "t",
+                               "o", NULL, 100) == -1);
+
+    CHECK(client_send_set("127.0.0.1", 0, "id", "app", "t", "k", "v",
+                          100) == -1);
+    CHECK(client_send_set("127.0.0.1", 1, "", "app", "t", "k", "v",
+                          100) == -1);
+    CHECK(client_send_set("127.0.0.1", 1, "id", "app", "t", "k v",
+                          "v", 100) == -1);
+    CHECK(client_send_set("127.0.0.1", 1, big, "app", "t", "k", "v",
+                          100) == -1);
+
+    CHECK(client_get_info("127.0.0.1", 1, "id", "app", "t",
+                          NULL, 0, 100) == -1);
+    CHECK(client_get_info("127.0.0.1", 1, "id", "app", "",
+                          buf, sizeof buf, 100) == -1);
+    CHECK(client_get_info("127.0.0.1", 1, big, "app", "t",
+                          buf, sizeof buf, 100) == -1);
+
+    CHECK(client_get_stats("127.0.0.1", 1, "id", "app", "t",
+                           "DAY", NULL, buf, sizeof buf, 100) == -1);
+    CHECK(client_get_stats("127.0.0.1", 1, "id", "app", "t",
+                           "DAY ", "2026", buf, sizeof buf, 100) == -1);
+    CHECK(client_get_stats("127.0.0.1", 1, big, "app", "t",
+                           "DAY", "2026", buf, sizeof buf, 100) == -1);
+
+    CHECK(client_send_timer("127.0.0.1", 1, "id", "app", "t",
+                            NULL, 5, 100) == -1);
+    CHECK(client_send_timer("127.0.0.1", 1, "id", "app", "t",
+                            "FOO", 5, 100) == -1);
+    CHECK(client_send_timer("127.0.0.1", 1, "id", "app", "t",
+                            "ON", 0, 100) == -1);
+    CHECK(client_send_timer("127.0.0.1", 1, "id", "app", "t",
+                            "ON", 90000, 100) == -1);
+    CHECK(client_send_timer("127.0.0.1", 1, big, "app", "t",
+                            "ON", 5, 100) == -1);
+    CHECK(client_send_timer("127.0.0.1", 1, "id", "app", "t",
+                            "CANCEL", 999, 100) == -1);   /* port 1 refused */
+
+    /* server accept rồi đóng ngay -> gửi được, recv EOF -> -1 */
+    ls = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(ls >= 0);
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(ls, (struct sockaddr *)&addr, sizeof addr) == 0);
+    CHECK(listen(ls, 1) == 0);
+    CHECK(getsockname(ls, (struct sockaddr *)&addr, &alen) == 0);
+    CHECK(pthread_create(&th, NULL, close_conn, &ls) == 0);
+
+    rc = client_get_info("127.0.0.1", ntohs(addr.sin_port),
+                         "LIGHT-01", "app", "tok",
+                         buf, sizeof buf, 1000);
+    CHECK(rc == -1);
+
+    pthread_join(th, NULL);
+    close(ls);
+}
+
 int main(void)
 {
     RUN(test_scan);
@@ -477,5 +578,6 @@ int main(void)
     RUN(test_get_stats_parses_success_response);
     RUN(test_passwd_device);
     RUN(test_recv_timeout);
+    RUN(test_client_bad_args);
     return TEST_DONE();
 }

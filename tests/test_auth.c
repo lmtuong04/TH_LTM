@@ -86,6 +86,7 @@ static void test_connect_info_flow(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = NULL;
+    c.token[0] = '\0';
 
     /* CONNECT sai số tham số -> 400 */
     {
@@ -190,6 +191,7 @@ static void test_passwd_persist(void)
     c.list = &list;
     c.auth = &auth;
     c.conf_path = conf;
+    c.token[0] = '\0';
 
     /* CONNECT lấy token */
     {
@@ -274,11 +276,76 @@ static void test_token_expiry(void)
     CHECK(auth_check(&t, "app1", tok) == 1);
 }
 
+/* A19: bảng token đầy -> auth_issue đá token cũ nhất; token hết hạn
+ * bị dọn trước khi xét đầy. */
+static void test_auth_evict_oldest(void)
+{
+    AuthTable t;
+    char tok[AUTH_TOKEN_LEN + 1], first[AUTH_TOKEN_LEN + 1];
+    char tmp[AUTH_TOKEN_LEN + 1];
+    int i;
+
+    auth_table_init(&t);
+
+    /* đầy bảng: AUTH_MAX_TOKENS token hợp lệ */
+    CHECK(auth_issue(&t, "app-fill", first, sizeof first) == 0);
+    for (i = 1; i < AUTH_MAX_TOKENS; i++)
+        CHECK(auth_issue(&t, "app-fill", tmp, sizeof tmp) == 0);
+    CHECK(t.n == AUTH_MAX_TOKENS);
+
+    /* cấp thêm -> token cũ nhất (first) bị đá ra */
+    CHECK(auth_issue(&t, "app-fill", tok, sizeof tok) == 0);
+    CHECK(t.n == AUTH_MAX_TOKENS);
+    CHECK(auth_check(&t, "app-fill", first) == 0);
+    CHECK(auth_check(&t, "app-fill", tok) == 1);
+
+    /* token ở giữa bảng cũ nhất -> nhánh oldest = i (i > 0) */
+    t.tokens[10].issued = time(NULL) - 200;
+    CHECK(auth_issue(&t, "app-fill", tmp, sizeof tmp) == 0);
+    CHECK(t.n == AUTH_MAX_TOKENS);
+
+    /* token hết hạn bị dọn trước -> n giảm, không cần đá */
+    t.tokens[0].issued = time(NULL) - AUTH_TOKEN_TTL - 1;
+    CHECK(auth_issue(&t, "app-fill", tmp, sizeof tmp) == 0);
+    CHECK(t.n <= AUTH_MAX_TOKENS);
+    CHECK(auth_check(&t, "app-fill", tmp) == 1);
+}
+
+/* B19: auth_revoke_token — xoá đúng 1 token, tham số thiếu -> 0. */
+static void test_revoke_token(void)
+{
+    AuthTable t;
+    char tok[AUTH_TOKEN_LEN + 1];
+
+    auth_table_init(&t);
+    CHECK(auth_revoke_token(&t, NULL) == 0);
+    CHECK(auth_revoke_token(&t, "deadbeef") == 0);
+    CHECK(auth_revoke_app(&t, NULL) == 0);
+    CHECK(auth_revoke_app(NULL, "app1") == 0);
+
+    /* auth_issue: buffer nhỏ / app_id quá dài / app_id NULL -> -1 */
+    CHECK(auth_issue(&t, "app1", tok, 4) == -1);
+    {
+        char long_app[AUTH_APP_ID_LEN + 1];
+        memset(long_app, 'a', sizeof long_app - 1);
+        long_app[sizeof long_app - 1] = '\0';
+        CHECK(auth_issue(&t, long_app, tok, sizeof tok) == -1);
+    }
+    CHECK(auth_issue(&t, NULL, tok, sizeof tok) == -1);
+
+    CHECK(auth_issue(&t, "app1", tok, sizeof tok) == 0);
+    CHECK(auth_revoke_token(&t, tok) == 1);
+    CHECK(auth_check(&t, "app1", tok) == 0);
+    CHECK(auth_revoke_token(&t, tok) == 0);
+}
+
 int main(void)
 {
     RUN(test_auth_table);
     RUN(test_connect_info_flow);
     RUN(test_passwd_persist);
     RUN(test_token_expiry);
+    RUN(test_auth_evict_oldest);
+    RUN(test_revoke_token);
     return TEST_DONE();
 }

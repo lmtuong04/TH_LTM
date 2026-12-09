@@ -76,8 +76,11 @@ int client_connect(const char *host, const char *service, int timeout_ms)
             if (select(fd + 1, NULL, &wfds, NULL, &tv) > 0) {
                 int err = 0;
                 socklen_t elen = sizeof err;
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0)
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0) {
                     cr = err ? -1 : 0;
+                    if (err)
+                        errno = err;   /* giữ ECONNREFUSED/ETIMEDOUT cho caller */
+                }
             } else {
                 errno = ETIMEDOUT;
             }
@@ -512,4 +515,42 @@ int client_get_stats(const char *host, int port, const char *id,
                                 timeout_ms) < 0)
         return -1;
     return response_payload(reply, stats, stats_cap);
+}
+
+int client_send_timer(const char *host, int port, const char *id,
+                      const char *app_id, const char *token,
+                      const char *action, long seconds, int timeout_ms)
+{
+    char command[PROTO_MAX_LINE];
+    char reply[PROTO_MAX_LINE];
+    int n, cancel;
+
+    if (!protocol_field_valid(id) || !protocol_field_valid(app_id) ||
+        !protocol_field_valid(token) || !protocol_field_valid(action)) {
+        errno = EINVAL;
+        return -1;
+    }
+    cancel = strcmp(action, "CANCEL") == 0;
+    if (!cancel && strcmp(action, "ON") != 0 && strcmp(action, "OFF") != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!cancel && (seconds < 1 || seconds > 86400)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (cancel)
+        n = snprintf(command, sizeof command, "TIMER %s %s %s CANCEL",
+                     id, app_id, token);
+    else
+        n = snprintf(command, sizeof command, "TIMER %s %s %s %s %ld",
+                     id, app_id, token, action, seconds);
+    if (n < 0 || (size_t)n >= sizeof command) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (exchange_device_command(host, port, command, reply, sizeof reply,
+                                timeout_ms) < 0)
+        return -1;
+    return parse_status(reply);
 }

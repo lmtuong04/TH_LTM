@@ -79,7 +79,7 @@ int persist_load(const char *path, DeviceList *list)
         m->total_sec_on = tsec;
         m->cur.wh = cwh;
         m->cur.sec_on = csec;
-        snprintf(m->cur.date, sizeof m->cur.date, "%s", date);
+        snprintf(m->cur.date, sizeof m->cur.date, "%.10s", date);
         /* đồng hồ tiếp tục từ bây giờ với công suất hiện tại */
         m->ts = time(NULL);
         m->power_w = (double)d->power_w;
